@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LexiangTV Toolkit · 迁移与测试指南</title>
+<style>
+  :root{
+    --ink:#F7F8FA; --panel:#FFFFFF; --panel2:#F1F3F7; --line:#E4E8EF;
+    --text:#1D2433; --dim:#596478; --faint:#909AA9;
+    --amber:#F2701D; --amber2:#D26316; --mint:#12996A; --blue:#2D6BE0; --violet:#7555D8; --red:#DC4A4A;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0; background:linear-gradient(180deg,#FFF8F2 0%,#F7F8FA 34%);
+    color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+    line-height:1.7; -webkit-font-smoothing:antialiased;
+  }
+  .wrap{max-width:1040px; margin:0 auto; padding:56px 28px 90px}
+  header{border-bottom:1px solid var(--line); padding-bottom:34px; margin-bottom:44px}
+  .eyebrow{font-size:11px; letter-spacing:3px; color:var(--amber); text-transform:uppercase}
+  h1{font-size:44px; line-height:1.15; margin:14px 0 12px; letter-spacing:-1px}
+  h1 small{display:block; font-size:13px; letter-spacing:3px; color:var(--faint); font-weight:400; margin-top:10px}
+  .lede{font-size:15px; color:var(--dim); max-width:760px}
+  h2{font-size:26px; margin:58px 0 8px; letter-spacing:-.5px}
+  h2 .no{color:var(--amber); font-variant-numeric:tabular-nums; margin-right:10px}
+  h3{font-size:16px; margin:26px 0 8px}
+  p{font-size:14px; color:var(--dim)}
+  .sub{font-size:13px; color:var(--faint); margin:0 0 18px}
+  .card{background:linear-gradient(180deg,var(--panel2),var(--panel)); border:1px solid var(--line); border-radius:22px; padding:22px 24px}
+  .grid{display:grid; gap:14px}
+  .g2{grid-template-columns:repeat(2,1fr)}
+  .g3{grid-template-columns:repeat(3,1fr)}
+  .g4{grid-template-columns:repeat(4,1fr)}
+  @media(max-width:860px){.g3,.g4{grid-template-columns:repeat(2,1fr)}}
+  @media(max-width:560px){.g2,.g3,.g4{grid-template-columns:1fr} h1{font-size:34px}}
+  .kpi{font-size:30px; font-weight:700; letter-spacing:-1px; margin:4px 0 2px}
+  .kpi.amber{color:var(--amber2)} .kpi.mint{color:var(--mint)} .kpi.blue{color:var(--blue)} .kpi.violet{color:var(--violet)}
+  .label{font-size:10px; letter-spacing:1.6px; color:var(--faint); text-transform:uppercase}
+  .tiny{font-size:11px; color:var(--faint)}
+  table{width:100%; border-collapse:collapse; margin:8px 0 6px; font-size:12.5px}
+  th,td{text-align:left; padding:11px 10px; border-bottom:1px solid var(--line); vertical-align:top}
+  th{font-size:10.5px; letter-spacing:1px; color:var(--faint); font-weight:500; text-transform:uppercase}
+  td:first-child{color:var(--text); font-weight:500}
+  tr:last-child td{border-bottom:none}
+  .tag{display:inline-block; padding:2px 8px; border-radius:99px; font-size:10px; line-height:18px; border:1px solid}
+  .tag.a{color:var(--amber2); border-color:#FFD7B8; background:#FFF1E7}
+  .tag.m{color:var(--mint); border-color:#BFE9D7; background:#E8F7F0}
+  .tag.b{color:var(--blue); border-color:#C9D9FB; background:#EAF1FF}
+  .note{border-left:2px solid var(--amber); padding:2px 0 2px 16px; color:var(--dim); font-size:13px; margin:18px 0}
+  pre{background:#1D2433; color:#E8EDF5; padding:16px 18px; border-radius:14px; font-size:12px; line-height:1.75; overflow-x:auto}
+  pre b{color:#FFB27A; font-weight:600}
+  code{background:#EEF1F6; padding:1px 6px; border-radius:5px; font-size:12px; color:#B14A0F}
+  .step{display:flex; gap:14px; align-items:flex-start; padding:14px 0; border-bottom:1px dashed var(--line)}
+  .step:last-child{border-bottom:none}
+  .num{flex:0 0 30px; height:30px; border-radius:50%; background:#FFF1E7; color:var(--amber2); font-weight:700; font-size:13px; display:flex; align-items:center; justify-content:center; border:1px solid #FFD7B8}
+  .step h4{margin:2px 0 3px; font-size:14px}
+  .step p{margin:0; font-size:12.5px; line-height:1.65}
+  .fig{margin:18px 0 6px; text-align:center}
+  .fig svg{max-width:100%; height:auto}
+  footer{margin-top:60px; padding-top:22px; border-top:1px solid var(--line); font-size:11px; color:var(--faint); display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <div class="eyebrow">LexiangTV Toolkit · 迁移指南</div>
+  <h1>把整个项目搬回家<br><small>换一台电脑继续编译、连电视测试</small></h1>
+  <p class="lede">
+    这个文件夹是自包含的：JDK、Gradle、Android SDK、依赖缓存、调试签名、ADB 私钥全部在里面。
+    拷到新电脑任意位置（建议 <code>D:\LexiangTV-Toolkit</code>），双击脚本就能编译，不需要再装 Android Studio。
+  </p>
+</header>
+
+<div class="grid g4">
+  <div class="card"><div class="label">整包大小</div><div class="kpi amber">2.0 GB</div><div class="tiny">含工具链与依赖缓存</div></div>
+  <div class="card"><div class="label">源码</div><div class="kpi blue">2 套</div><div class="tiny">工具 + 电视桌面</div></div>
+  <div class="card"><div class="label">脚本</div><div class="kpi mint">6 个</div><div class="tiny">检测 / 编译 / 连接 / 安装</div></div>
+  <div class="card"><div class="label">签名</div><div class="kpi violet">已带</div><div class="tiny">与 1.0 / 1.1 完全一致</div></div>
+</div>
+
+<h2><span class="no">01</span>先决定要带哪些</h2>
+<p class="sub">回家只测试、还是要继续改代码，带的东西不一样。</p>
+
+<table>
+  <tr><th>场景</th><th>要带什么</th><th>体积</th><th>怎么用</th></tr>
+  <tr>
+    <td><span class="tag m">只测试</span></td>
+    <td>只要 <code>output</code> 里的 APK，微信/QQ 发到手机装即可</td>
+    <td>约 9 MB</td>
+    <td>手机装上工具，连电视就能试</td>
+  </tr>
+  <tr>
+    <td><span class="tag a">要编译</span></td>
+    <td>整个 <code>LexiangTV-Toolkit</code> 文件夹</td>
+    <td>2.0 GB</td>
+    <td>跑 <code>2-build-tool.bat</code> 出新包</td>
+  </tr>
+  <tr>
+    <td><span class="tag b">改桌面</span></td>
+    <td>同上，另外确认 <code>aerial-tv</code> 目录在</td>
+    <td>2.0 GB</td>
+    <td>跑 <code>5-build-desktop.bat</code></td>
+  </tr>
+</table>
+
+<div class="note">
+  2.0 GB 用微信传不了。用 U 盘直接拖文件夹最快；要传网盘就先双击 <code>0-pack-to-zip.bat</code> 压成一个 zip（旁边会多出 <code>LexiangTV-Toolkit.zip</code>）。
+</div>
+
+<h2><span class="no">02</span>到新电脑后的四步</h2>
+<p class="sub">全部双击运行，按顺序来就行。路径里有中文或空格都不影响，但建议放在 D 盘根目录。</p>
+
+<div class="card">
+  <div class="step">
+    <div class="num">1</div>
+    <div>
+      <h4>拷贝到位</h4>
+      <p>把整个 <code>LexiangTV-Toolkit</code> 文件夹放到 <code>D:\</code> 下，路径变成 <code>D:\LexiangTV-Toolkit</code>。<br>
+      不要只拷里面的子目录，脚本靠相对位置找工具链。</p>
+    </div>
+  </div>
+  <div class="step">
+    <div class="num">2</div>
+    <div>
+      <h4>1-check-env.bat — 环境自检</h4>
+      <p>逐项打印 JDK / Gradle / SDK / adb / 依赖缓存是否就位。全部 <b>[OK]</b> 才往下走。<br>
+      如果有 <b>[!!]</b>，说明拷贝时被拦了（常见是杀毒软件），补拷那一项即可。</p>
+    </div>
+  </div>
+  <div class="step">
+    <div class="num">3</div>
+    <div>
+      <h4>2-build-tool.bat — 编出工具 APK</h4>
+      <p>先尝试离线编译（依赖缓存已带，约 2 分钟）；缓存不全时自动转联网。<br>
+      产物会复制到 <code>output\LexiangTV-Tool-debug.apk</code>。</p>
+    </div>
+  </div>
+  <div class="step">
+    <div class="num">4</div>
+    <div>
+      <h4>4-install-to-phone.bat — 装到手机</h4>
+      <p>手机用数据线连电脑，打开「USB 调试」，双击脚本自动安装。<br>
+      不想连电脑的话，直接把 output 里的 APK 发到手机点安装也一样。</p>
+    </div>
+  </div>
+</div>
+
+<h2><span class="no">03</span>包里到底是什么</h2>
+<p class="sub">如果只想临时改点东西，知道文件在哪比看懂整个结构有用。</p>
+
+<div class="fig">
+<svg viewBox="0 0 900 420" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="目录结构图">
+  <defs>
+    <linearGradient id="box" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#F4F6FA"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="900" height="420" fill="none"/>
+
+  <rect x="20" y="18" width="300" height="86" rx="16" fill="url(#box)" stroke="#E4E8EF"/>
+  <text x="40" y="48" font-size="14" fill="#1D2433" font-family="sans-serif" font-weight="600">lexiang-tool</text>
+  <text x="40" y="70" font-size="10.5" fill="#596478" font-family="sans-serif">手机端工具(App)。改 UI 和 ADB 逻辑都在这里</text>
+  <text x="40" y="88" font-size="10.5" fill="#D26316" font-family="sans-serif">app/src/main/java/com/lexiang/tv/tool/</text>
+
+  <rect x="340" y="18" width="300" height="86" rx="16" fill="url(#box)" stroke="#E4E8EF"/>
+  <text x="360" y="48" font-size="14" fill="#1D2433" font-family="sans-serif" font-weight="600">aerial-tv</text>
+  <text x="360" y="70" font-size="10.5" fill="#596478" font-family="sans-serif">电视桌面本体(LexiangTV)，带新首页与屏保</text>
+  <text x="360" y="88" font-size="10.5" fill="#D26316" font-family="sans-serif">ui/newhome · Screensaver · MemoryBooster</text>
+
+  <rect x="660" y="18" width="220" height="86" rx="16" fill="url(#box)" stroke="#E4E8EF"/>
+  <text x="680" y="48" font-size="14" fill="#1D2433" font-family="sans-serif" font-weight="600">output</text>
+  <text x="680" y="70" font-size="10.5" fill="#596478" font-family="sans-serif">现成 APK、说明文档、宣传图</text>
+  <text x="680" y="88" font-size="10.5" fill="#596478" font-family="sans-serif">不编译也能直接用</text>
+
+  <rect x="20" y="126" width="420" height="112" rx="16" fill="url(#box)" stroke="#E4E8EF"/>
+  <text x="40" y="156" font-size="14" fill="#1D2433" font-family="sans-serif" font-weight="600">.toolchain</text>
+  <text x="40" y="178" font-size="10.5" fill="#596478" font-family="sans-serif">jdk-17 · gradle-8.13 / 8.14.3 · sdk(platform 36)</text>
+  <text x="40" y="196" font-size="10.5" fill="#596478" font-family="sans-serif">sdk/platform-tools → adb 命令行工具</text>
+  <text x="40" y="214" font-size="10.5" fill="#596478" font-family="sans-serif">gradle-home/caches → 依赖缓存，离线编译靠它</text>
+
+  <rect x="460" y="126" width="420" height="112" rx="16" fill="url(#box)" stroke="#E4E8EF"/>
+  <text x="480" y="156" font-size="14" fill="#1D2433" font-family="sans-serif" font-weight="600">.toolchain\android-home</text>
+  <text x="480" y="178" font-size="10.5" fill="#596478" font-family="sans-serif">debug.keystore → 编译签名，和已发布包一致</text>
+  <text x="480" y="196" font-size="10.5" fill="#596478" font-family="sans-serif">adbkey / adbkey.pub → ADB 认证私钥</text>
+  <text x="480" y="214" font-size="10.5" fill="#12996A" font-family="sans-serif">有它才能在电视上直接覆盖升级</text>
+
+  <rect x="20" y="266" width="860" height="130" rx="16" fill="#FFFBF7" stroke="#FFE0C9"/>
+  <text x="40" y="294" font-size="13" fill="#D26316" font-family="sans-serif" font-weight="600">根目录 6 个脚本，按编号用</text>
+  <text x="40" y="318" font-size="11" fill="#596478" font-family="sans-serif">0-pack-to-zip.bat  压成 zip，方便传网盘</text>
+  <text x="40" y="338" font-size="11" fill="#596478" font-family="sans-serif">1-check-env.bat  环境检测     2-build-tool.bat  编译工具     5-build-desktop.bat  编译桌面</text>
+  <text x="40" y="358" font-size="11" fill="#596478" font-family="sans-serif">3-connect-tv.bat  电脑直连电视(可拖 APK 上去装)     4-install-to-phone.bat  装到手机</text>
+  <text x="40" y="380" font-size="10" fill="#909AA9" font-family="sans-serif">双击运行；黑窗口里出现 Press any key 就说明跑完了</text>
+</svg>
+</div>
+
+<h2><span class="no">04</span>回家测试的完整链路</h2>
+<p class="sub">工具装在手机上，手机通过局域网 ADB 指挥电视。电脑只负责编译和应急调试。</p>
+
+<div class="fig">
+<svg viewBox="0 0 900 200" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="测试链路">
+  <rect x="30" y="50" width="180" height="96" rx="16" fill="#FFFFFF" stroke="#E4E8EF"/>
+  <text x="120" y="86" font-size="12.5" fill="#1D2433" text-anchor="middle" font-family="sans-serif" font-weight="600">电脑</text>
+  <text x="120" y="108" font-size="10" fill="#596478" text-anchor="middle" font-family="sans-serif">编 APK / 应急 adb</text>
+  <text x="120" y="126" font-size="10" fill="#909AA9" text-anchor="middle" font-family="sans-serif">可选</text>
+
+  <rect x="360" y="50" width="180" height="96" rx="16" fill="#FFF7F1" stroke="#FFD7B8"/>
+  <text x="450" y="86" font-size="12.5" fill="#1D2433" text-anchor="middle" font-family="sans-serif" font-weight="600">手机</text>
+  <text x="450" y="108" font-size="10" fill="#D26316" text-anchor="middle" font-family="sans-serif">乐享电视工具</text>
+  <text x="450" y="126" font-size="10" fill="#909AA9" text-anchor="middle" font-family="sans-serif">指挥端</text>
+
+  <rect x="690" y="50" width="180" height="96" rx="16" fill="#FFFFFF" stroke="#E4E8EF"/>
+  <text x="780" y="86" font-size="12.5" fill="#1D2433" text-anchor="middle" font-family="sans-serif" font-weight="600">电视</text>
+  <text x="780" y="108" font-size="10" fill="#596478" text-anchor="middle" font-family="sans-serif">5555 端口 / 桌面</text>
+  <text x="780" y="126" font-size="10" fill="#909AA9" text-anchor="middle" font-family="sans-serif">被控端</text>
+
+  <line x1="210" y1="98" x2="355" y2="98" stroke="#C9D9FB" stroke-width="2" stroke-dasharray="5 5"/>
+  <text x="282" y="90" font-size="9.5" fill="#2D6BE0" text-anchor="middle" font-family="sans-serif">USB 装包</text>
+
+  <line x1="540" y1="98" x2="685" y2="98" stroke="#FFD7B8" stroke-width="2"/>
+  <polygon points="685,98 676,93 676,103" fill="#FFD7B8"/>
+  <text x="613" y="90" font-size="9.5" fill="#D26316" text-anchor="middle" font-family="sans-serif">Wi-Fi ADB</text>
+</svg>
+</div>
+
+<div class="grid g2">
+  <div class="card">
+    <h3>电视端准备</h3>
+    <p style="margin:0;font-size:12.5px">
+      设置 → 关于 → 版本号，连点 7 次<br>
+      开发者选项 → 打开「USB 调试」+「网络调试 / ADB 调试」<br>
+      记下电视 IP：设置 → 网络 → 当前 Wi-Fi 详情
+    </p>
+  </div>
+  <div class="card">
+    <h3>手机端</h3>
+    <p style="margin:0;font-size:12.5px">
+      装好工具 → 首页点「扫描」找到电视 → 连接<br>
+      电视第一次会弹「允许调试」，遥控器点允许并勾选始终<br>
+      然后依次试：智能安装 → 垃圾清理 → 推送壁纸
+    </p>
+  </div>
+</div>
+
+<h2><span class="no">05</span>电脑直连电视（可选）</h2>
+<p class="sub">不想走手机时，用 <code>3-connect-tv.bat</code> 让电脑直接连电视，拿遥控器或 adb 排查问题。</p>
+
+<pre>双击 <b>3-connect-tv.bat</b>  →  输入电视 IP（如 192.168.1.23）
+
+连接成功后会打印型号、安卓版本、当前桌面组件。
+要装 APK：把 apk 文件直接拖到这个 bat 的图标上，会自动连上并安装。
+
+常用命令（在 cmd 里，adb 已在包内）：
+  <b>.toolchain\sdk\platform-tools\adb.exe</b> connect 192.168.1.23:5555
+  <b>adb</b> shell dumpsys package com.lexiang.tv.tool | findstr version
+  <b>adb</b> shell cmd package resolve-activity --brief -c android.intent.category.HOME</pre>
+
+<div class="note">
+  电视连不上，先确认 5555 端口开着：电视第一次开机后需要在开发者选项里手动打开「网络调试」；
+  部分品牌（极米、小米）重启后会关闭，需要重新打开。
+</div>
+
+<h2><span class="no">06</span>可能遇到的问题</h2>
+
+<table>
+  <tr><th>现象</th><th>原因</th><th>处理</th></tr>
+  <tr>
+    <td>双击 bat 一闪而过</td>
+    <td>路径里被挪动了，或脚本被解压到临时目录</td>
+    <td>确认整个文件夹完整，右键「以管理员身份运行」再试</td>
+  </tr>
+  <tr>
+    <td>报错 <code>SDK location not found</code></td>
+    <td><code>local.properties</code> 还是旧路径</td>
+    <td>重新跑一次 <code>2-build-tool.bat</code>，它会自动重写</td>
+  </tr>
+  <tr>
+    <td>离线编译失败，一直转圈</td>
+    <td>依赖缓存没拷全（杀毒软件常拦 aar/jar）</td>
+    <td>脚本会自动转联网；装了杀毒软件的话把整个文件夹加白名单</td>
+  </tr>
+  <tr>
+    <td>装新包提示签名冲突</td>
+    <td>新电脑用了自己的 debug 签名</td>
+    <td>脚本已自动放入包内签名；若之前手动装过别的版本，先卸载再装</td>
+  </tr>
+  <tr>
+    <td>电视不弹「允许调试」</td>
+    <td>之前授权过别的电脑，或端口没开</td>
+    <td>电视设置里「撤销 USB 调试授权」后重连；确认网络调试已开</td>
+  </tr>
+  <tr>
+    <td>智能安装还是网络错误</td>
+    <td>家里网络对 GitHub 及加速通道都不友好</td>
+    <td>先在面板上换「下载线路」；仍不行就在电脑上手动下 APK，拖进 3-connect-tv.bat 安装</td>
+  </tr>
+</table>
+
+<h2><span class="no">07</span>出门前的检查单</h2>
+
+<div class="card">
+  <div class="step">
+    <div class="num">✓</div>
+    <div><h4>整个文件夹拷完，不是只有源码</h4>
+    <p><code>.toolchain</code> 和 <code>.workbuddy</code> 都是隐藏文件夹，拷贝时确认「显示隐藏项目」。</p></div>
+  </div>
+  <div class="step">
+    <div class="num">✓</div>
+    <div><h4>新电脑上跑过 1-check-env.bat</h4>
+    <p>全绿再离开，避免到家才发现缺文件。</p></div>
+  </div>
+  <div class="step">
+    <div class="num">✓</div>
+    <div><h4>手机里装了工具，且电视开过网络调试</h4>
+    <p>这两件事在家做不了，最好提前弄好。</p></div>
+  </div>
+  <div class="step">
+    <div class="num">✓</div>
+    <div><h4>带上一根 USB 数据线</h4>
+    <p>手机装包和排查时都用得上，比无线稳定。</p></div>
+  </div>
+</div>
+
+<footer>
+  <span>LexiangTV Toolkit · 迁移与测试指南</span>
+  <span>包内已含 JDK 17 · Gradle 8.13/8.14.3 · Android SDK 36 · 调试签名</span>
+</footer>
+
+</div>
+</body>
+</html>

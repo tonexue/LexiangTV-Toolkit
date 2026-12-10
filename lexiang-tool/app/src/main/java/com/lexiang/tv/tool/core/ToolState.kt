@@ -1,0 +1,1080 @@
+package com.lexiang.tv.tool.core
+
+import android.content.Context
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelFileDescriptor
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/** What one connected TV is, and the socket that reaches it. */
+class Session(val client: AdbClient, val host: String, val port: Int)
+
+/**
+ * The screen's memory: every value the UI draws, and every operation it can start. Operations are
+ * suspend functions run from the UI's scope; each one writes into [task] so the home screen can
+ * show the stage and progress of whatever the owner just tapped.
+ */
+class ToolState(private val app: Context) {
+
+    private val main = Handler(Looper.getMainLooper())
+    private val prefs = app.getSharedPreferences("lexiang", Context.MODE_PRIVATE)
+    private val guardScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var guardJob: Job? = null
+    private var installedTarget: DesktopTarget? = null
+
+    var tab by mutableStateOf(0)
+    var session by mutableStateOf<Session?>(null); private set
+
+    var connecting by mutableStateOf(false); private set
+    var connectNote by mutableStateOf(""); private set
+    var connectError by mutableStateOf<String?>(null); private set
+
+    var info by mutableStateOf<TvInfo?>(null); private set
+    var memory by mutableStateOf<Memory?>(null); private set
+    var storage by mutableStateOf<Storage?>(null); private set
+
+    var found by mutableStateOf<List<String>>(emptyList()); private set
+    var scanningNetwork by mutableStateOf(false); private set
+    var saved by mutableStateOf(Devices.load(app)); private set
+
+    var junk by mutableStateOf<List<Junk>>(emptyList()); private set
+    var scanningJunk by mutableStateOf(false); private set
+    var scannedOnce by mutableStateOf(false); private set
+    var cleaning by mutableStateOf(false); private set
+    var boosting by mutableStateOf(false); private set
+    var cleanResult by mutableStateOf<CleanResult?>(null)
+
+    var apps by mutableStateOf<List<TvApp>>(emptyList()); private set
+    var appsLoading by mutableStateOf(false); private set
+    var appFilter by mutableStateOf(0) // 0 all, 1 third-party, 2 system
+    var appQuery by mutableStateOf("")
+
+    var push by mutableStateOf(PushState()); private set
+
+    var releases by mutableStateOf<Map<String, DesktopRelease>>(emptyMap()); private set
+    var releaseLoading by mutableStateOf(false); private set
+    var releaseError by mutableStateOf<String?>(null); private set
+
+    /** "auto" or a [Mirrors] id, remembered between visits. */
+    var mirrorChoice by mutableStateOf(prefs.getString("mirror", Mirrors.AUTO) ?: Mirrors.AUTO)
+        private set
+    private var lastGoodMirror: String? = prefs.getString("mirror.last", null)
+
+    /** The line the last successful request used, for the sheet's caption. */
+    var activeMirror by mutableStateOf<String?>(null); private set
+
+    var guard by mutableStateOf(GuardState()); private set
+    var homeCandidates by mutableStateOf<List<String>>(emptyList()); private set
+    /** Launchers found on this TV, with their real labels when the probe is available. */
+    var guardTargets by mutableStateOf<List<GuardTarget>>(emptyList()); private set
+    var guardTarget by mutableStateOf<GuardTarget?>(null); private set
+    /** Vendor power-on property values, shown in diagnostics and the device report. */
+    var bootInfo by mutableStateOf(""); private set
+
+    var wallpaperPreview by mutableStateOf<ImageBitmap?>(null); private set
+    var wallpaperName by mutableStateOf<String?>(null); private set
+    private var wallpaperUri: Uri? = null
+
+    var apkName by mutableStateOf<String?>(null); private set
+    var apkSize by mutableStateOf(0L); private set
+    private var apkUri: Uri? = null
+
+    var toast by mutableStateOf<String?>(null)
+    var logs by mutableStateOf<List<String>>(emptyList()); private set
+
+    /** One card on the home screen follows every long-running operation. */
+    var task by mutableStateOf(TaskProgress()); private set
+
+    val isConnected: Boolean get() = session != null
+
+    /** The application context, for the screens that open an external browser or clipboard. */
+    val context: Context get() = app
+
+    // ---- shared feedback ----
+
+    private fun log(line: String) {
+        val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+        main.post {
+            logs = (logs + "$time  $line").takeLast(120)
+            if (task.stage == TaskStage.Running) {
+                task = task.copy(log = (task.log + line).takeLast(6))
+            }
+        }
+    }
+
+    private fun say(text: String) {
+        main.post { toast = text }
+    }
+
+    private fun beginTask(title: String, detail: String = "") {
+        main.post { task = TaskProgress(title, TaskStage.Running, detail, 0f, emptyList()) }
+    }
+
+    private fun taskStep(value: Float, detail: String) {
+        main.post {
+            if (task.stage == TaskStage.Running) {
+                task = task.copy(progress = value.coerceIn(0f, 1f), detail = detail)
+            }
+        }
+    }
+
+    private fun endTask(ok: Boolean, detail: String) {
+        main.post {
+            task = task.copy(
+                stage = if (ok) TaskStage.Done else TaskStage.Failed,
+                progress = 1f,
+                detail = detail,
+            )
+        }
+    }
+
+    /** Byte counters from downloading, pushing and installing all land in the same box. */
+    private fun progress(
+        sent: Long,
+        total: Long,
+        phase: String = "发送",
+        weight: Float = 1f,
+        offset: Float = 0f,
+    ) {
+        val value = if (total <= 0) 0f else (sent.toFloat() / total).coerceIn(0f, 1f)
+        val detail = "$phase ${fmtBytes(sent)} / ${fmtBytes(total)}"
+        main.post {
+            if (push.stage == PushStage.Sending || push.stage == PushStage.Preparing) {
+                push = push.copy(stage = PushStage.Sending, progress = value, detail = detail)
+            }
+            if (task.stage == TaskStage.Running) {
+                task = task.copy(progress = (offset + value * weight).coerceIn(0f, 1f), detail = detail)
+            }
+        }
+    }
+
+    // ---- connection ----
+
+    suspend fun connect(host: String, port: Int = Devices.DEFAULT_PORT) {
+        if (connecting) return
+        connecting = true
+        connectError = null
+        connectNote = "正在连接 $host:$port…"
+        beginTask("连接电视", "正在连接 $host:$port")
+        val crypto = withContext(Dispatchers.IO) { AdbKeys.load(app) }
+        val client = AdbClient(host, port, crypto)
+        // A timed-out operation closes the socket underneath us. Drop the stale "connected"
+        // state immediately so the next tap says "connect first" instead of failing cryptically.
+        client.onLost = {
+            main.post {
+                if (session?.client === client) {
+                    session = null
+                    info = null
+                    memory = null
+                    storage = null
+                    junk = emptyList()
+                    apps = emptyList()
+                    connectNote = "与电视的连接已断开，请重新连接"
+                    connectError = "连接已断开，请重新连接"
+                    say("与电视的连接已断开，请重新连接")
+                }
+            }
+        }
+        try {
+            log("连接 $host:$port")
+            withContext(Dispatchers.IO) {
+                client.connect(90_000)
+                val info = TvOps.info(client)
+                withContext(Dispatchers.Main) {
+                    session = Session(client, host, port)
+                    this@ToolState.info = info
+                    connectNote = "已连接 ${info.displayName}"
+                    Devices.remember(app, host, port, info.displayName)
+                    saved = Devices.load(app)
+                }
+                val mem = TvOps.memory(client)
+                val store = TvOps.storage(client)
+                withContext(Dispatchers.Main) {
+                    memory = mem
+                    storage = store
+                }
+            }
+            val message = "已连接 ${info?.displayName ?: host}"
+            endTask(true, message)
+            say(message)
+        } catch (e: Exception) {
+            runCatching { client.close() }
+            session = null
+            info = null
+            connectError = e.message ?: "连接失败"
+            connectNote = ""
+            endTask(false, connectError.orEmpty())
+            say(connectError.orEmpty())
+        } finally {
+            connecting = false
+        }
+    }
+
+    fun disconnect() {
+        stopGuard()
+        runCatching { session?.client?.close() }
+        session = null
+        info = null
+        memory = null
+        storage = null
+        junk = emptyList()
+        scannedOnce = false
+        apps = emptyList()
+        installedTarget = null
+    }
+
+    suspend fun scanNetwork() {
+        if (scanningNetwork) return
+        scanningNetwork = true
+        found = emptyList()
+        beginTask("扫描局域网", "正在寻找已打开网络调试的设备")
+        try {
+            val foundNow = Devices.scan { ip -> main.post { if (ip !in found) found = found + ip } }
+            main.post { found = foundNow }
+            val message = if (foundNow.isEmpty()) "没有发现电视，请确认电视已打开「网络调试」" else "发现 ${foundNow.size} 台设备"
+            endTask(true, message)
+            say(message)
+        } catch (e: Exception) {
+            val message = "扫描失败：${e.message}"
+            endTask(false, message)
+            say(message)
+        } finally {
+            scanningNetwork = false
+        }
+    }
+
+    /** Read every launcher that can answer Home, then write the result into the shared task box. */
+    suspend fun detectHome() {
+        val s = session ?: return
+        beginTask("检测桌面", "正在读取当前主页与可用桌面")
+        try {
+            val (home, candidates) = withContext(Dispatchers.IO) {
+                TvOps.currentHome(s.client) to TvOps.homeCandidates(s.client)
+            }
+            homeCandidates = candidates
+            val message = if (candidates.isEmpty()) {
+                "只读到当前主页：${home.ifBlank { "未知" }}"
+            } else {
+                "找到 ${candidates.size} 个桌面候选"
+            }
+            log(message)
+            endTask(true, message)
+            say(message)
+        } catch (e: Exception) {
+            val message = e.message ?: "桌面检测失败"
+            endTask(false, message)
+            say(message)
+        }
+    }
+
+    /** Restore the TV's original power-on launcher settings, keeping desktops installed. */
+    suspend fun restoreBootSettings() {
+        val s = session ?: run { say("请先连接电视"); return }
+        beginTask("还原开机设置", "正在恢复电视原厂开机桌面")
+        try {
+            val pkg = installedTarget?.pkg ?: guardTarget?.pkg ?: "app.orchard.tv"
+            val component = installedTarget?.component ?: guardTarget?.component ?: "app.orchard.tv/.MainActivity"
+            val applied = withContext(Dispatchers.IO) {
+                TvOps.restoreBootLaunch(s.client, pkg, component)
+            }
+            refreshBootInfo()
+            val message = if (applied.isEmpty()) {
+                "没有找到本工具写入的开机设置，电视可能本来就是原厂桌面"
+            } else {
+                applied.forEach { log("还原开机：$it") }
+                "已还原开机设置，重启电视后回到原厂桌面"
+            }
+            log(message)
+            endTask(true, message)
+            say(message)
+        } catch (e: Exception) {
+            val message = e.message ?: "还原失败"
+            endTask(false, message)
+            say(message)
+        }
+    }
+
+    /** Re-read the vendor power-on properties so users can confirm direct-to-desktop setup. */
+    suspend fun refreshBootInfo() {
+        val s = session ?: return
+        val text = withContext(Dispatchers.IO) {
+            runCatching { TvOps.bootLaunchInfo(s.client) }.getOrDefault("读取失败")
+        }
+        bootInfo = text
+    }
+
+    /** Discover every launcher on this TV so any third-party desktop can be the guard target. */
+    suspend fun detectGuardTargets() {
+        val s = session ?: run { say("请先连接电视"); return }
+        refreshBootInfo()
+        beginTask("检测桌面", "正在读取电视上的桌面应用")
+        try {
+            val (components, labels) = withContext(Dispatchers.IO) {
+                val found = TvOps.homeCandidates(s.client)
+                val known = if (apps.isNotEmpty()) apps else runCatching { TvOps.apps(s.client) }.getOrDefault(emptyList())
+                found to known.associate { it.pkg to it.displayName }
+            }
+            val targets = components.distinct().map { component ->
+                val pkg = component.substringBefore('/')
+                GuardTarget(pkg, component, labels[pkg].orEmpty())
+            }
+            guardTargets = targets
+            homeCandidates = components
+            if (guardTarget != null && targets.none { it.component == guardTarget?.component }) guardTarget = null
+            if (guardTarget == null && targets.size == 1) guardTarget = targets.first()
+            val message = if (targets.isEmpty()) {
+                "没找到可响应主页键的桌面，请先安装第三方桌面"
+            } else {
+                "找到 ${targets.size} 个桌面，选一个作为守护目标"
+            }
+            log(message)
+            endTask(true, message)
+            say(message)
+        } catch (e: Exception) {
+            val message = e.message ?: "桌面检测失败"
+            endTask(false, message)
+            say(message)
+        }
+    }
+
+    fun chooseGuardTarget(component: String) {
+        val wasEnabled = guard.enabled
+        guardTarget = guardTargets.firstOrNull { it.component == component }
+        val message = guardTarget?.let { "守护目标：${it.displayLabel}" } ?: "已取消守护目标"
+        log(message)
+        say(message)
+        if (wasEnabled && guardTarget != null) {
+            stopGuard()
+            startGuard()
+        }
+    }
+
+    /** Open the TV's accessibility settings; the owner enables a launcher's guard service there. */
+    suspend fun openAccessibilitySettings() {
+        val s = session ?: run { say("请先连接电视"); return }
+        beginTask("打开电视无障碍设置")
+        try {
+            val message = withContext(Dispatchers.IO) { TvOps.openAccessibilitySettings(s.client) }
+            log(message)
+            endTask(true, message)
+            say(message)
+        } catch (e: Exception) {
+            val message = e.message ?: "打开无障碍设置失败"
+            log(message)
+            endTask(false, message)
+            say(message)
+        }
+    }
+
+    suspend fun setHomeComponent(component: String) {
+        val s = session ?: return
+        beginTask("切换桌面", component)
+        try {
+            val out = withContext(Dispatchers.IO) { TvOps.setHome(s.client, component) }
+            val ok = !out.contains("Error", ignoreCase = true) && !out.contains("not found", ignoreCase = true)
+            val message = if (ok) "已设置主页：$component" else "电视拒绝了：${out.trim().take(100)}"
+            log(message)
+            endTask(ok, message)
+            say(message)
+            if (ok) {
+                info = info?.copy(home = component)
+                refresh()
+            }
+        } catch (e: Exception) {
+            val message = e.message ?: "切换桌面失败"
+            endTask(false, message)
+            say(message)
+        }
+    }
+
+    /** A plain-text report the owner can copy into a bug report; no account or Wi-Fi data. */
+    fun deviceReport(): String {
+        val i = info
+        val m = memory
+        val st = storage
+        return buildString {
+            append("乐享电视管家 · 设备检测报告\n")
+            append("时间：${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())}\n")
+            append("机型：${i?.displayName ?: "未知"}\n")
+            append("品牌：${i?.brand?.ifBlank { "未知" } ?: "未知"}\n")
+            append("系统：Android ${i?.android ?: "未知"} (SDK ${i?.sdk ?: 0}) · ${i?.abi ?: "未知"}\n")
+            append("当前主页：${i?.home?.ifBlank { "未知" } ?: "未知"}\n")
+            if (homeCandidates.isNotEmpty()) {
+                append("桌面候选（${homeCandidates.size}）：\n")
+                homeCandidates.forEach { append("  · $it\n") }
+            }
+            append("可用内存：${m?.let { fmtBytes(it.availKb * 1024) } ?: "未知"}\n")
+            append("剩余空间：${st?.let { fmtBytes(it.freeKb * 1024) } ?: "未知"}\n")
+            append("桌面守护：${if (guard.enabled) "${guard.label} · 已恢复 ${guard.restores} 次" else "未开启"}\n")
+            append("已安装桌面：${if (i?.desktopInstalled == true) "是" else "否"}\n")
+            if (bootInfo.isNotBlank()) append("开机组件：\n${bootInfo.lines().joinToString("\n") { "  · $it" }}\n")
+        }
+    }
+
+    suspend fun refresh() {
+        val s = session ?: return
+        runCatching {
+            withContext(Dispatchers.IO) {
+                val mem = TvOps.memory(s.client)
+                val store = TvOps.storage(s.client)
+                withContext(Dispatchers.Main) {
+                    memory = mem
+                    storage = store
+                }
+            }
+        }
+    }
+
+    // ---- cleaning ----
+
+    suspend fun scanJunk() {
+        val s = session ?: return
+        if (scanningJunk) return
+        scanningJunk = true
+        cleanResult = null
+        beginTask("扫描垃圾", "正在统计缓存、残留和安装包")
+        try {
+            log("扫描垃圾")
+            val (mem, store, list) = withContext(Dispatchers.IO) { TvOps.scanJunk(s.client) }
+            junk = list
+            memory = mem
+            storage = store
+            scannedOnce = true
+            val total = list.filter { it.bytes > 0 }.sumOf { it.bytes }
+            val message = if (total > 0) "发现 ${fmtBytes(total)} 可清理" else "电视很干净，没有找到垃圾"
+            endTask(true, message)
+            say(message)
+        } catch (e: Exception) {
+            val message = e.message ?: "扫描失败"
+            endTask(false, message)
+            say(message)
+        } finally {
+            scanningJunk = false
+        }
+    }
+
+    fun toggleJunk(kind: JunkKind) {
+        junk = junk.map { if (it.kind == kind) it.copy(enabled = !it.enabled) else it }
+    }
+
+    suspend fun clean() {
+        val s = session ?: return
+        if (cleaning) return
+        val selected = junk.filter { it.enabled && it.bytes > 0 }
+        if (selected.isEmpty()) {
+            say("先勾选要清理的项目")
+            return
+        }
+        cleaning = true
+        beginTask("清理垃圾", "正在删除 ${selected.size} 类项目")
+        try {
+            log("清理 ${selected.joinToString { it.kind.title }}")
+            taskStep(0.4f, "正在清理 ${selected.joinToString { it.kind.title }}")
+            val result = withContext(Dispatchers.IO) { TvOps.clean(s.client, selected) }
+            cleanResult = result
+            junk = emptyList()
+            scannedOnce = true
+            taskStep(0.8f, "正在复查可用空间")
+            refresh()
+            val message = "清理完成，释放 ${fmtBytes(result.freedStorage)}"
+            endTask(true, message)
+            say(message)
+        } catch (e: Exception) {
+            val message = e.message ?: "清理失败"
+            endTask(false, message)
+            say(message)
+        } finally {
+            cleaning = false
+        }
+    }
+
+    suspend fun boost() {
+        val s = session ?: return
+        if (boosting) return
+        boosting = true
+        beginTask("一键加速", "正在结束后台进程并清理缓存")
+        try {
+            log("一键加速")
+            taskStep(0.35f, "正在结束后台进程")
+            val result = withContext(Dispatchers.IO) { TvOps.boost(s.client) }
+            cleanResult = result
+            taskStep(0.8f, "正在复查可用内存")
+            refresh()
+            val message = "加速完成，可用内存 +${fmtBytes(result.freedMemory)}"
+            endTask(true, message)
+            say(message)
+        } catch (e: Exception) {
+            val message = e.message ?: "加速失败"
+            endTask(false, message)
+            say(message)
+        } finally {
+            boosting = false
+        }
+    }
+
+    // ---- smart install from GitHub ----
+
+    /** Pick a download line: "auto", or a [Mirrors] id. Triggers a fresh check. */
+    fun setMirror(id: String) {
+        mirrorChoice = id
+        prefs.edit().putString("mirror", id).apply()
+        releases = emptyMap()
+        releaseError = null
+        activeMirror = null
+        Github.resetDead()
+    }
+
+    private fun rememberMirror() {
+        val id = Github.lastGood ?: return
+        lastGoodMirror = id
+        prefs.edit().putString("mirror.last", id).apply()
+        activeMirror = Mirrors.byId(id)?.label
+    }
+
+    /**
+     * Where the 「浏览器下载」 button should go. The public accelerators only forward files, they
+     * cannot render the release page, so this is the real github.com address.
+     */
+    fun releasePageUrl(specId: String): String {
+        val spec = runCatching { DesktopCatalog.spec(specId) }.getOrNull() ?: return "https://github.com"
+        return "${spec.page}/releases/latest"
+    }
+
+    suspend fun fetchReleases(force: Boolean = false) {
+        if (releaseLoading) return
+        if (releases.isNotEmpty() && !force) return
+        if (force) Github.resetDead()
+        releaseLoading = true
+        releaseError = null
+        beginTask("检查桌面版本", "正在读取最新版本，会自动切换线路")
+        try {
+            val failures = mutableListOf<String>()
+            val result = withContext(Dispatchers.IO) {
+                DesktopCatalog.specs.mapNotNull { spec ->
+                    runCatching { Github.latest(spec, mirrorChoice, lastGoodMirror) }
+                        .onFailure { failures += "${spec.label}：${it.message}" }
+                        .getOrNull()
+                }
+            }
+            rememberMirror()
+            releases = result.associateBy { it.id }
+            if (result.isEmpty()) {
+                val reason = failures.firstOrNull()?.substringAfter("：")?.take(60) ?: "网络不可用"
+                throw AdbException("读不到版本（$reason），换个线路或稍后再试")
+            }
+            val via = activeMirror?.let { " · 线路 $it" }.orEmpty()
+            val message = "已获取 ${result.size} 个桌面的最新版本$via"
+            endTask(true, message)
+            say(message)
+        } catch (e: Exception) {
+            releaseError = e.message ?: "读取失败"
+            endTask(false, releaseError.orEmpty())
+            say(releaseError.orEmpty())
+        } finally {
+            releaseLoading = false
+        }
+    }
+
+    suspend fun installDesktop(specId: String, flavor: String) {
+        val s = session ?: run { say("请先连接电视"); return }
+        val spec = runCatching { DesktopCatalog.spec(specId) }.getOrNull() ?: return
+        val target = DesktopCatalog.target(specId, flavor)
+        val release = releases[specId] ?: runCatching {
+            withContext(Dispatchers.IO) { Github.latest(spec, mirrorChoice, lastGoodMirror) }
+        }.getOrNull() ?: run { say("读不到版本信息，换个线路再试"); return }
+        val asset = release.asset(flavor) ?: run { say("没有 ${target.flavorLabel} 安装包"); return }
+
+        beginTask("安装 ${target.label} ${target.flavorLabel}", "准备 ${asset.name}")
+        push = PushState(stage = PushStage.Preparing, title = target.label, detail = "准备安装包")
+        val dest = File(app.cacheDir, "github-$specId-$flavor.apk")
+        try {
+            log("下载 ${asset.name} ${String.format(Locale.US, "%.1f", asset.sizeMb)} MB")
+            if (!dest.isFile || dest.length() < 200_000) {
+                taskStep(0.02f, "正在下载 ${asset.name}")
+                val mirror = withContext(Dispatchers.IO) {
+                    Github.download(asset, dest, mirrorChoice, lastGoodMirror) { sent, total ->
+                        progress(sent, total, "下载", weight = 0.5f)
+                    }
+                }
+                rememberMirror()
+                log("下载线路 ${mirror.label}")
+            } else {
+                progress(dest.length(), dest.length(), "下载", weight = 0.5f)
+            }
+            log("下载完成 ${fmtBytes(dest.length())}")
+
+            taskStep(0.52f, "正在推送到电视")
+            push = push.copy(stage = PushStage.Sending, detail = "正在推送到电视")
+            val report = withContext(Dispatchers.IO) {
+                Installer.install(
+                    client = s.client,
+                    local = dest,
+                    tag = "$specId-$flavor",
+                    onProgress = { sent, total -> progress(sent, total, "推送", weight = 0.33f, offset = 0.5f) },
+                    onStage = { stage -> main.post { push = push.copy(detail = stage) } },
+                )
+            }
+            log(report.raw.take(400))
+            taskStep(0.8f, "正在确认安装结果")
+            val present = report.newPackages.any { it.startsWith(target.pkg) } ||
+                withContext(Dispatchers.IO) { runCatching { Installer.installed(s.client, target.pkg) }.getOrDefault(false) }
+            if (!report.ok && !present) {
+                val message = report.note ?: installFailure(report.raw)
+                push = push.copy(stage = PushStage.Failed, detail = message, raw = report.raw)
+                endTask(false, message)
+                say(message)
+                return
+            }
+
+            taskStep(0.92f, "正在设置主页与守护")
+            withContext(Dispatchers.IO) { TvOps.grantWriteSecure(s.client, target.pkg) }
+            if (target.guardService != null) {
+                withContext(Dispatchers.IO) { TvOps.enableGuard(s.client, target.pkg, target.guardService) }
+                log("已启用守护服务 ${target.guardService}")
+            }
+            val homeOutput = withContext(Dispatchers.IO) { TvOps.setHome(s.client, target.component) }
+            log(homeOutput.trim().take(160))
+            // Vendor-private power-on properties: some firmwares ignore set-home-activity at boot
+            // and open the stock launcher first, then the guard pulls it back seconds later.
+            val sdk = latestSdk(s.client)
+            val bootApplied = withContext(Dispatchers.IO) {
+                TvOps.configureBootLaunch(s.client, target.pkg, target.component, sdk)
+            }
+            bootApplied.forEach { log("开机直达：$it") }
+            withContext(Dispatchers.IO) { runCatching { TvOps.startDesktop(s.client, target.component) } }
+            val latest = withContext(Dispatchers.IO) { runCatching { TvOps.info(s.client) }.getOrNull() }
+            if (latest != null) info = latest
+
+            installedTarget = target
+            val ok = latest?.home?.startsWith(target.pkg) == true
+            val bootHint = if (bootApplied.isEmpty()) "" else "，已配置开机直达"
+            val message = when {
+                ok -> "已安装并接管主页键$bootHint"
+                report.note != null -> report.note + bootHint
+                else -> "已安装。请在电视上按主页键，选择「${target.label}」并勾选「始终」"
+            }
+            push = push.copy(stage = PushStage.Done, detail = message, progress = 1f, raw = report.raw)
+            endTask(true, message)
+            say(message)
+        } catch (e: Exception) {
+            val message = e.message ?: "安装失败"
+            log(message)
+            push = push.copy(stage = PushStage.Failed, detail = message)
+            endTask(false, message)
+            say(message)
+        }
+    }
+
+    fun launchDesktop() {
+        val s = session ?: return
+        val target = installedTarget ?: inferTarget() ?: run { say("还没有安装可启动的桌面"); return }
+        scopeLaunch {
+            val out = withContext(Dispatchers.IO) { TvOps.startDesktop(s.client, target.component) }
+            if (out.contains("Error", ignoreCase = true)) say("电视上没有找到 ${target.label}") else say("已打开 ${target.label}")
+        }
+    }
+
+    private fun scopeLaunch(block: suspend () -> Unit) {
+        guardScope.launch { block() }
+    }
+
+    /** Current SDK of the connected TV, read live so brand-specific setup sees the right value. */
+    private fun latestSdk(client: com.lexiang.tv.tool.core.AdbClient): Int =
+        runCatching { client.shell("getprop ro.build.version.sdk", 12_000).trim().toIntOrNull() ?: 0 }
+            .getOrDefault(info?.sdk ?: 0)
+
+    /** Which desktop guard should watch: the last one installed, or one already on the TV. */
+    private fun inferTarget(): DesktopTarget? {
+        installedTarget?.let { return it }
+        val packages = info?.desktopPackages.orEmpty()
+        return when {
+            packages.any { it.startsWith("app.halotv.launcher") } -> DesktopCatalog.target("halo", "standard")
+            packages.any { it.startsWith("app.orchard.tv") } -> DesktopCatalog.target("aerial", "standard")
+            else -> null
+        }
+    }
+
+    /** Restore Home if the television flips back to the stock launcher while the tool is open. */
+    fun startGuard() {
+        if (guardJob?.isActive == true) return
+        val target = guardTarget ?: inferTarget()?.let {
+            GuardTarget(it.pkg, it.component, it.label)
+        } ?: run {
+            say("请先到「桌面候选」选择守护目标，或安装 Aerial TV / Halo TV")
+            return
+        }
+        guardTarget = target
+        guard = GuardState(true, target.displayLabel, target.pkg, "守护已开启", 0)
+        log("守护 ${target.displayLabel}")
+        guardJob = guardScope.launch {
+            while (isActive) {
+                delay(20_000)
+                val s = session ?: continue
+                // Pre-6.0 has no reliable "preferred Home" query: the resumed activity is just
+                // whatever is on screen, so treating it as Home would yank the viewer out of
+                // whatever they are watching. Re-assert the setting instead, without stealing focus.
+                val sdk = info?.sdk ?: 99
+                if (sdk in 1..22) {
+                    runCatching { TvOps.setHome(s.client, target.component) }
+                    main.post {
+                        guard = guard.copy(lastCheck = "旧系统 · 已重申默认桌面 · ${SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())}")
+                    }
+                    continue
+                }
+                val home = runCatching { TvOps.currentHome(s.client) }.getOrNull() ?: continue
+                if (home.startsWith(target.pkg)) {
+                    main.post { guard = guard.copy(lastCheck = "主页正常 · ${SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())}") }
+                } else {
+                    runCatching { TvOps.setHome(s.client, target.component) }
+                    runCatching { TvOps.startDesktop(s.client, target.component) }
+                    main.post {
+                        guard = guard.copy(restores = guard.restores + 1, lastCheck = "刚刚恢复了主页")
+                    }
+                    log("守护：主页被改为 $home，已恢复")
+                    say("守护：已把主页恢复到 ${target.displayLabel}")
+                }
+            }
+        }
+    }
+
+    fun stopGuard() {
+        guardJob?.cancel()
+        guardJob = null
+        main.post {
+            if (guard.enabled) guard = guard.copy(enabled = false, lastCheck = "守护已关闭")
+        }
+    }
+
+    /**
+     * Turns what `pm` printed into one sentence the owner can act on. The code, not the whole
+     * message, decides: every firmware prints a different sentence around the same failure.
+     */
+    private fun installFailure(output: String): String {
+        val text = output.trim()
+        val code = Regex("INSTALL_[A-Z_]+").find(text)?.value
+        return when {
+            code == null && text.isBlank() -> "安装失败：电视没有回应。请亮屏后重试，或用 TV 的文件管理器安装"
+            code == null -> "安装失败：${text.replace("\n", " ").take(120)}"
+            code.endsWith("UPDATE_INCOMPATIBLE") || code.endsWith("VERSION_DOWNGRADE") ->
+                "电视上已有同包名、不同签名的版本。先卸载旧版再装（应用页可卸载）"
+            code.endsWith("INSUFFICIENT_STORAGE") -> "电视空间不足，先用「垃圾清理」清一次再装"
+            code.endsWith("USER_RESTRICTED") || code.endsWith("UNKNOWN_SOURCES") ->
+                "电视禁止了后台安装，请在电视设置里允许「未知来源」"
+            code.endsWith("VERIFICATION_FAILURE") -> "电视的安装校验拒绝了它，可换官方原包再试"
+            code.contains("NO_MATCHING_ABIS") -> "这个安装包与电视芯片不匹配（电视是 ${info?.abi ?: "未知"}）"
+            code.endsWith("OLDER_SDK") -> "安装包要求的系统版本比电视高，换低版本试试"
+            code.endsWith("ALREADY_EXISTS") -> "电视上已经有这个应用，先卸载再装"
+            code.contains("PARSE") || code.endsWith("INVALID_APK") ->
+                "安装包不完整或格式不对，多半是传输中断，重新下载再装"
+            code.endsWith("TEST_ONLY") -> "这是开发者测试包，电视不接受"
+            else -> "$code：${text.replace("\n", " ").take(100)}"
+        }
+    }
+
+    // ---- push ----
+
+    fun pickWallpaper(uri: Uri?) {
+        wallpaperUri = uri
+        wallpaperName = uri?.lastPathSegment?.substringAfterLast('/')
+        wallpaperPreview = uri?.let { decodePreview(it) }
+    }
+
+    private fun decodePreview(uri: Uri): ImageBitmap? = runCatching {
+        // A phone photo is often 12 MP; decoded whole that is 48 MB, which the heap cannot take.
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        app.contentResolver.openFileDescriptor(uri, "r")?.use { pfd: ParcelFileDescriptor ->
+            BitmapFactory.decodeFileDescriptor(pfd.fileDescriptor, null, bounds)
+        }
+        if (bounds.outWidth <= 0) return null
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) > 1280) sample *= 2
+        app.contentResolver.openFileDescriptor(uri, "r")?.use { pfd: ParcelFileDescriptor ->
+            BitmapFactory.decodeFileDescriptor(
+                pfd.fileDescriptor,
+                null,
+                BitmapFactory.Options().apply { inSampleSize = sample },
+            )?.asImageBitmap()
+        }
+    }.getOrNull()
+
+    suspend fun pushWallpaper() {
+        val s = session ?: return
+        val uri = wallpaperUri ?: run { say("先选择一张图片"); return }
+        if (push.stage == PushStage.Sending) return
+        beginTask("推送壁纸", "正在读取图片")
+        push = PushState(stage = PushStage.Preparing, title = "推送壁纸", detail = "正在读取图片")
+        try {
+            val file = copyToCache(uri, "wallpaper.jpg") ?: throw AdbException("读不到这张图片")
+            val remote = "/sdcard/Pictures/LexiangTV/lexiang_${System.currentTimeMillis()}.jpg"
+            push = push.copy(stage = PushStage.Sending, detail = "正在发送 ${fmtBytes(file.length())}")
+            withContext(Dispatchers.IO) {
+                // SEND fails when the folder is not there yet; the desktop reads it back later.
+                s.client.shell("mkdir -p /sdcard/Pictures/LexiangTV", 15_000)
+                s.client.push(file, remote, onProgress = { sent, total -> progress(sent, total) })
+                // A truncated 0-byte file used to be reported as success. Verify what actually
+                // landed before claiming the wallpaper was delivered.
+                val landed = runCatching {
+                    s.client.shell("stat -c %s '$remote' 2>/dev/null || wc -c < '$remote'", 15_000)
+                        .lineSequence().map { it.trim() }
+                        .firstOrNull { it.toLongOrNull() != null }?.toLongOrNull() ?: -1
+                }.getOrDefault(-1)
+                if (landed != file.length()) {
+                    throw AdbException("图片只传到电视 ${fmtBytes(landed.coerceAtLeast(0))}，不完整，请重试")
+                }
+            }
+            val target = inferTarget()
+            var applied = false
+            if (target != null && target.pkg.startsWith("app.orchard.tv")) {
+                val output = withContext(Dispatchers.IO) {
+                    s.client.shell(
+                        "am broadcast -a app.orchard.tv.CONFIG -n ${target.pkg}/.guard.ConfigReceiver --es photo ${TvOps.quote(remote)}",
+                        25_000,
+                    )
+                }
+                log(output.trim().take(200))
+                applied = output.contains("photo_received", ignoreCase = true)
+            }
+            val message = if (applied) "已经设为电视壁纸" else "图片已存到电视的 Pictures/LexiangTV，可在桌面壁纸里选它"
+            push = push.copy(stage = PushStage.Done, detail = message, progress = 1f)
+            endTask(true, message)
+            say(if (applied) "壁纸已换好" else "图片已传到电视")
+        } catch (e: Exception) {
+            val message = e.message ?: "推送失败"
+            push = push.copy(stage = PushStage.Failed, detail = message)
+            endTask(false, message)
+            say(message)
+        }
+    }
+
+    fun pickApk(uri: Uri?) {
+        apkUri = uri
+        apkName = uri?.lastPathSegment?.substringAfterLast('/')
+        apkSize = uri?.let { runCatching { app.contentResolver.openFileDescriptor(it, "r")?.use { p -> p.statSize } }.getOrNull() } ?: 0L
+        if (apkSize <= 0 && uri != null) {
+            apkSize = runCatching {
+                app.contentResolver.query(uri, null, null, null, null)?.use { c ->
+                    val i = c.getColumnIndex("_size")
+                    if (i >= 0 && c.moveToFirst()) c.getLong(i) else 0L
+                } ?: 0L
+            }.getOrDefault(0L)
+        }
+    }
+
+    suspend fun installApk() {
+        val s = session ?: return
+        val uri = apkUri ?: run { say("先选择一个 APK"); return }
+        if (push.stage == PushStage.Sending) return
+        beginTask("安装应用", "正在读取安装包")
+        push = PushState(stage = PushStage.Preparing, title = "安装应用", detail = "正在读取安装包")
+        try {
+            val file = copyToCache(uri, "install.apk") ?: throw AdbException("读不到这个安装包，请换一个文件管理器再选一次")
+            val name = apkName.orEmpty().lowercase()
+            if (name.endsWith(".apks") || name.endsWith(".xapk") || name.endsWith(".apkm")) {
+                throw AdbException("这是分卷安装包（${name.substringAfterLast('.')}），电视只能装单个 APK")
+            }
+            if (!looksLikeApk(file)) {
+                throw AdbException("这个文件不是完整的 APK（${fmtBytes(file.length())}），可能还没下载完")
+            }
+            push = push.copy(stage = PushStage.Sending, detail = "正在发送 ${fmtBytes(file.length())}")
+            val report = withContext(Dispatchers.IO) {
+                Installer.install(
+                    client = s.client,
+                    local = file,
+                    tag = "user",
+                    onProgress = { sent, total -> progress(sent, total) },
+                    onStage = { stage -> main.post { push = push.copy(detail = stage) } },
+                )
+            }
+            log(report.raw.take(400))
+            if (!report.ok) {
+                val message = report.note ?: installFailure(report.raw)
+                push = push.copy(stage = PushStage.Failed, detail = message, raw = report.raw)
+                endTask(false, message)
+                say(message)
+                return
+            }
+            push = push.copy(stage = PushStage.Done, detail = "安装完成", progress = 1f, raw = report.raw)
+            endTask(true, "安装完成")
+            say("安装完成")
+        } catch (e: Exception) {
+            val message = e.message ?: "安装失败"
+            log(message)
+            push = push.copy(stage = PushStage.Failed, detail = message)
+            endTask(false, message)
+            say(message)
+        }
+    }
+
+    /** A picked file must at least be a ZIP: `pm` rejects anything else with a parse error. */
+    private fun looksLikeApk(file: File): Boolean = runCatching {
+        if (file.length() < 100_000) return false
+        val head = ByteArray(4)
+        file.inputStream().use { it.read(head) }
+        head[0] == 'P'.code.toByte() && head[1] == 'K'.code.toByte()
+    }.getOrDefault(false)
+
+    private suspend fun copyToCache(uri: Uri, name: String): File? = withContext(Dispatchers.IO) {
+        runCatching {
+            val out = File(app.cacheDir, name)
+            app.contentResolver.openInputStream(uri)?.use { input ->
+                out.outputStream().use { output -> input.copyTo(output) }
+            }
+            out.takeIf { it.length() > 0 }
+        }.getOrNull()
+    }
+
+    // ---- apps ----
+
+    /** Unpacks the TV-side metadata probe from assets into the cache dir. */
+    private fun probeDex(): File? = runCatching {
+        val out = File(app.cacheDir, "lxprobe.dex")
+        app.assets.open("lxprobe.dex").use { input ->
+            out.outputStream().use { output -> input.copyTo(output) }
+        }
+        out.takeIf { it.length() > 0 }
+    }.getOrNull()
+
+    suspend fun loadApps() {
+        val s = session ?: return
+        if (appsLoading) return
+        appsLoading = true
+        beginTask("读取应用列表", "正在枚举电视上的应用")
+        try {
+            val base = withContext(Dispatchers.IO) { TvOps.apps(s.client) }
+            // Best effort: if the probe cannot run on this firmware, keep the plain package list.
+            val meta = withContext(Dispatchers.IO) {
+                val dex = probeDex()
+                if (dex == null) emptyMap<String, AppMeta>()
+                else runCatching { TvOps.appMeta(s.client, dex) }.getOrDefault(emptyMap())
+            }
+            apps = base.map { a ->
+                val m = meta[a.pkg] ?: return@map a
+                a.copy(label = m.label, iconPng = m.iconPng)
+            }
+            val note = if (meta.isEmpty()) {
+                "找到 ${apps.size} 个应用"
+            } else {
+                "找到 ${apps.size} 个应用 · 已读取名称与图标"
+            }
+            endTask(true, note)
+        } catch (e: Exception) {
+            val message = e.message ?: "读取应用列表失败"
+            endTask(false, message)
+            say(message)
+        } finally {
+            appsLoading = false
+        }
+    }
+
+    suspend fun setAppEnabled(target: TvApp, enabled: Boolean) {
+        val s = session ?: return
+        beginTask(if (enabled) "启用应用" else "停用应用", target.pkg)
+        try {
+            val out = withContext(Dispatchers.IO) {
+                if (enabled) TvOps.enable(s.client, target.pkg) else TvOps.disable(s.client, target.pkg)
+            }
+            val ok = out.contains("new state", ignoreCase = true) || out.contains("enabled", ignoreCase = true)
+            if (!ok) {
+                val message = "电视拒绝了：${out.trim().take(100)}"
+                endTask(false, message)
+                say(message)
+                return
+            }
+            apps = apps.map { if (it.pkg == target.pkg) it.copy(enabled = enabled) else it }
+            val message = if (enabled) "已启用 ${target.pkg}" else "已停用 ${target.pkg}"
+            endTask(true, message)
+            say(message)
+        } catch (e: Exception) {
+            val message = e.message ?: "操作失败"
+            endTask(false, message)
+            say(message)
+        }
+    }
+
+    suspend fun restoreApp(target: TvApp) {
+        val s = session ?: return
+        beginTask("恢复预装", target.pkg)
+        try {
+            val out = withContext(Dispatchers.IO) { TvOps.restore(s.client, target.pkg) }
+            val ok = out.contains("new state", ignoreCase = true) || out.contains("enabled", ignoreCase = true) ||
+                out.contains("Success", ignoreCase = true)
+            val message = if (ok) "已恢复 ${target.pkg}" else "恢复失败：${out.trim().take(100)}"
+            log(message)
+            endTask(ok, message)
+            say(message)
+            if (ok) loadApps()
+        } catch (e: Exception) {
+            val message = e.message ?: "恢复失败"
+            endTask(false, message)
+            say(message)
+        }
+    }
+
+    suspend fun uninstall(target: TvApp) {
+        val s = session ?: return
+        beginTask("卸载应用", target.pkg)
+        try {
+            val out = withContext(Dispatchers.IO) { TvOps.uninstall(s.client, target.pkg) }
+            if (out.contains("Success", ignoreCase = true)) {
+                apps = apps.filterNot { it.pkg == target.pkg }
+                endTask(true, "已卸载 ${target.pkg}")
+                say("已卸载 ${target.pkg}")
+            } else {
+                val message = "卸载失败：${out.trim().take(100)}"
+                endTask(false, message)
+                say(message)
+            }
+        } catch (e: Exception) {
+            val message = e.message ?: "卸载失败"
+            endTask(false, message)
+            say(message)
+        }
+    }
+
+    // ---- remote ----
+
+    suspend fun key(code: Int) {
+        val s = session ?: return
+        runCatching { withContext(Dispatchers.IO) { TvOps.key(s.client, code) } }
+    }
+
+    suspend fun sendText(value: String) {
+        val s = session ?: return
+        if (value.isBlank()) return
+        runCatching { withContext(Dispatchers.IO) { TvOps.text(s.client, value) } }
+            .onFailure { say("电视不支持输入") }
+    }
+
+    fun resetPush() {
+        push = PushState()
+    }
+}
+
+const val REMOTE_APK = "/data/local/tmp/lexiangtv-push.apk"
+
+fun fmtBytes(bytes: Long): String {
+    if (bytes <= 0) return "0 B"
+    val kb = bytes / 1024.0
+    if (kb < 1024) return "${kb.toInt()} KB"
+    val mb = kb / 1024.0
+    if (mb < 1024) return String.format(Locale.US, "%.1f MB", mb)
+    return String.format(Locale.US, "%.2f GB", mb / 1024.0)
+}

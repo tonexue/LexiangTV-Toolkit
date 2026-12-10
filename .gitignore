@@ -1,0 +1,29 @@
+# 本地工具链（JDK / Android SDK / Gradle 缓存 / 调试签名），体积很大且不随仓库发布
+/.toolchain/
+
+# WorkBuddy 会话数据
+/.workbuddy/
+
+# 构建产物与缓存
+**/build/
+**/.gradle/
+**/.kotlin/
+**/.cxx/
+**/.idea/
+**/*.iml
+local.properties
+
+# 发布产物、视频、浏览器配置、软著材料
+/output/
+/*.apk
+/*.zip
+
+# 嵌套仓库元数据：源码作为普通文件纳入本仓库
+/aerial-tv/.git/
+/aerial-tv/.git.local/
+
+# 系统 / 编辑器临时文件
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
