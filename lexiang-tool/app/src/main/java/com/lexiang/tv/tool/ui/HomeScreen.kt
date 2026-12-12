@@ -95,7 +95,7 @@ fun HomeScreen(
                 Label("LEXIANG TV MANAGER", size = 9.sp, color = Ink.faint, letterSpacing = 2.2.sp)
                 Spacer(Modifier.height(3.dp))
                 Label(
-                    "slogen：电视清理 | 应用管理 | 桌面更换 一键操作",
+                    "电视清理 | 应用管理 | 桌面更换 一键操作",
                     size = 9.sp,
                     color = Ink.amberSoft,
                     maxLines = 1,
@@ -113,9 +113,6 @@ fun HomeScreen(
 
         Spacer(Modifier.height(16.dp))
         TaskPanel(state)
-
-        Spacer(Modifier.height(12.dp))
-        UpdateCard(state, scope)
 
         Spacer(Modifier.height(14.dp))
 
@@ -418,6 +415,11 @@ fun HomeScreen(
                 Label("查看图文步骤 ›", size = 11.sp, color = Ink.amber, modifier = Modifier.clickable(onClick = onGuide))
             }
         }
+
+        Spacer(Modifier.height(22.dp))
+        SectionTitle("应用更新", "检查 GitHub 最新版本")
+        Spacer(Modifier.height(8.dp))
+        UpdateCard(state, scope)
 
         Spacer(Modifier.height(16.dp))
         AuthorCard(state)
