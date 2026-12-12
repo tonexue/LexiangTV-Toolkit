@@ -4,6 +4,10 @@
 
 当前版本：**1.4.8**（`lexiang-tool/app/build.gradle.kts`）。
 
+## 界面说明书
+
+[图文界面说明书](docs/界面说明书.md)：含首页、在线桌面库、清理、推送、应用管理、使用指南、GitHub 应用搜索等真实界面截图与操作说明。
+
 ## 功能
 
 - Wi-Fi ADB 连接与握手恢复，兼容老电视的 `connect() must be called first` 问题。
