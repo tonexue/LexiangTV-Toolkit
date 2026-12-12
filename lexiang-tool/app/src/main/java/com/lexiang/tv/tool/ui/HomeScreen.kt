@@ -95,7 +95,7 @@ fun HomeScreen(
                 Label("LEXIANG TV MANAGER", size = 9.sp, color = Ink.faint, letterSpacing = 2.2.sp)
                 Spacer(Modifier.height(3.dp))
                 Label(
-                    "soogen：电视清理 | 应用管理 | 桌面更换 一键操作",
+                    "slogen：电视清理 | 应用管理 | 桌面更换 一键操作",
                     size = 9.sp,
                     color = Ink.amberSoft,
                     maxLines = 1,
