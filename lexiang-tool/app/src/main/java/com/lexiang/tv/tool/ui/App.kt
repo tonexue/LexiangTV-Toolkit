@@ -52,6 +52,8 @@ fun LexiangApp() {
     var showCandidates by remember { mutableStateOf(false) }
     var showReport by remember { mutableStateOf(false) }
     var showLogs by remember { mutableStateOf(false) }
+    var onlineDesktops by remember { mutableStateOf(false) }
+    var githubApps by remember { mutableStateOf(false) }
 
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         state.pickWallpaper(uri)
@@ -93,6 +95,8 @@ fun LexiangApp() {
                         onRemote = { remote = true },
                         onTab = { state.tab = it },
                         onDesktop = { desktopFocus = it },
+                        onOnlineDesktops = { onlineDesktops = true },
+                        onGithubApps = { githubApps = true },
                         onCandidates = { showCandidates = true },
                         onReport = { showReport = true },
                         onLogs = { showLogs = true },
@@ -124,6 +128,8 @@ fun LexiangApp() {
         if (guide) GuideSheet { guide = false }
         if (remote) RemoteSheet(state, scope) { remote = false }
         desktopFocus?.let { focus -> DesktopSheet(state, scope, focus) { desktopFocus = null } }
+        if (onlineDesktops) OnlineDesktopSheet(state, scope) { onlineDesktops = false }
+        if (githubApps) GithubAppSearchSheet(state, scope) { githubApps = false }
         if (showCandidates) HomeCandidatesSheet(state, scope) { showCandidates = false }
         if (showReport) ReportSheet(state) { showReport = false }
         if (showLogs) LogsSheet(state) { showLogs = false }

@@ -1,6 +1,8 @@
 package com.lexiang.tv.tool.core
 
+import com.lexiang.tv.tool.BuildConfig
 import android.content.Context
+import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Handler
@@ -11,6 +13,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.core.content.FileProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -39,6 +42,7 @@ class ToolState(private val app: Context) {
     private val guardScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var guardJob: Job? = null
     private var installedTarget: DesktopTarget? = null
+    private var updateChecked = false
 
     var tab by mutableStateOf(0)
     var session by mutableStateOf<Session?>(null); private set
@@ -72,6 +76,24 @@ class ToolState(private val app: Context) {
     var releases by mutableStateOf<Map<String, DesktopRelease>>(emptyMap()); private set
     var releaseLoading by mutableStateOf(false); private set
     var releaseError by mutableStateOf<String?>(null); private set
+
+    // ---- self update ----
+    var update by mutableStateOf<AppUpdate?>(null); private set
+    var updateChecking by mutableStateOf(false); private set
+    var updateDownloading by mutableStateOf(false); private set
+    var updateReady by mutableStateOf(false); private set
+    var updateError by mutableStateOf<String?>(null); private set
+
+    // ---- curated online desktops ----
+    var onlineReleases by mutableStateOf<Map<String, DesktopRelease>>(emptyMap()); private set
+    var onlineLoading by mutableStateOf(false); private set
+    var thumbnails by mutableStateOf<Map<String, ImageBitmap>>(emptyMap()); private set
+
+    // ---- GitHub app search ----
+    var appSearchQuery by mutableStateOf(""); private set
+    var appSearchResults by mutableStateOf<List<GithubAppHit>>(emptyList()); private set
+    var appSearching by mutableStateOf(false); private set
+    var appSearchError by mutableStateOf<String?>(null); private set
 
     /** "auto" or a [Mirrors] id, remembered between visits. */
     var mirrorChoice by mutableStateOf(prefs.getString("mirror", Mirrors.AUTO) ?: Mirrors.AUTO)
@@ -593,6 +615,259 @@ class ToolState(private val app: Context) {
         }
     }
 
+    // ---- self update ----
+
+    private fun updateFile(tag: String): File =
+        File(app.cacheDir, "lexiang-update-${tag.replace(Regex("[^A-Za-z0-9._-]"), "_")}.apk")
+
+    /** Checks this app's own GitHub release. Safe to call on every home-screen entry. */
+    suspend fun checkUpdate(force: Boolean = false) {
+        if (updateChecking) return
+        if (!force && updateChecked) return
+        updateChecking = true
+        updateError = null
+        beginTask("检查更新", "正在读取 GitHub 最新版本")
+        try {
+            val found = withContext(Dispatchers.IO) {
+                Updater.check(BuildConfig.VERSION_NAME, mirrorChoice, lastGoodMirror)
+            }
+            rememberMirror()
+            val skipped = prefs.getString("update.skipped", "")
+            update = found?.takeIf { it.tag != skipped }
+            updateReady = found?.let { updateFile(it.tag).let { f -> f.isFile && f.length() > 200_000 } } ?: false
+            updateChecked = true
+            val message = if (update == null) {
+                "当前已是最新版本 ${BuildConfig.VERSION_NAME}"
+            } else {
+                "发现新版本 ${update?.version}，可以直接下载安装"
+            }
+            log(message)
+            endTask(true, message)
+            if (update != null) say(message)
+        } catch (e: Exception) {
+            updateError = e.message ?: "检查更新失败"
+            log(updateError.orEmpty())
+            endTask(false, updateError.orEmpty())
+        } finally {
+            updateChecking = false
+        }
+    }
+
+    suspend fun downloadUpdate() {
+        val u = update ?: run { say("还没有可下载的新版本"); return }
+        if (updateDownloading) return
+        updateDownloading = true
+        updateError = null
+        beginTask("下载更新", "正在下载 ${u.version}")
+        val dest = updateFile(u.tag)
+        try {
+            if (!dest.isFile || dest.length() < 200_000) {
+                withContext(Dispatchers.IO) {
+                    Github.download(u.asset, dest, mirrorChoice, lastGoodMirror) { sent, total ->
+                        progress(sent, total, "下载更新")
+                    }
+                }
+                rememberMirror()
+            }
+            updateReady = true
+            val message = "更新包已下载，点「安装」完成升级"
+            endTask(true, message)
+            say(message)
+        } catch (e: Exception) {
+            updateError = e.message ?: "下载更新失败"
+            log(updateError.orEmpty())
+            endTask(false, updateError.orEmpty())
+            say(updateError.orEmpty())
+        } finally {
+            updateDownloading = false
+        }
+    }
+
+    fun installUpdate() {
+        val u = update ?: return
+        val file = updateFile(u.tag)
+        if (!file.isFile) {
+            say("更新包还没下载好")
+            return
+        }
+        val uri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
+        val intent = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(uri, "application/vnd.android.package-archive")
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { app.startActivity(intent) }
+            .onFailure { say("这台手机没有可用的应用安装器") }
+    }
+
+    fun skipUpdate() {
+        update?.let { prefs.edit().putString("update.skipped", it.tag).apply() }
+        update = null
+        updateReady = false
+        say("已跳过这个版本")
+    }
+
+    // ---- curated online desktops ----
+
+    suspend fun fetchOnlineDesktops(force: Boolean = false) {
+        if (onlineLoading) return
+        if (onlineReleases.isNotEmpty() && !force) return
+        onlineLoading = true
+        beginTask("在线桌面", "正在读取 4 个 GitHub 桌面项目")
+        try {
+            val loaded = withContext(Dispatchers.IO) {
+                OnlineDesktops.all.mapNotNull { d ->
+                    runCatching { Github.latestAny(d.repo, d.label, mirrorChoice, lastGoodMirror) }.getOrNull()
+                }
+            }
+            rememberMirror()
+            onlineReleases = loaded.associateBy { it.repo }
+            loadThumbs()
+            val message = "已获取 ${loaded.size} 个在线桌面的版本"
+            log(message)
+            endTask(true, message)
+            say(message)
+        } catch (e: Exception) {
+            val message = e.message ?: "读取在线桌面失败"
+            endTask(false, message)
+            say(message)
+        } finally {
+            onlineLoading = false
+        }
+    }
+
+    suspend fun loadThumbs() = withContext(Dispatchers.IO) {
+        val loaded = mutableMapOf<String, ImageBitmap>()
+        for (d in OnlineDesktops.all) {
+            for (mirror in Mirrors.order(mirrorChoice, lastGoodMirror)) {
+                val bytes = runCatching { Github.bytes(mirror.wrap(d.thumbUrl), 15_000) }.getOrNull() ?: continue
+                val bitmap = decodeThumb(bytes) ?: continue
+                loaded[d.id] = bitmap
+                break
+            }
+        }
+        if (loaded.isNotEmpty()) withContext(Dispatchers.Main) { thumbnails = thumbnails + loaded }
+    }
+
+    private fun decodeThumb(bytes: ByteArray): ImageBitmap? = runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) > 480 || bounds.outHeight / (sample * 2) > 320) sample *= 2
+        BitmapFactory.decodeByteArray(
+            bytes, 0, bytes.size,
+            BitmapFactory.Options().apply { inSampleSize = sample },
+        )?.asImageBitmap()
+    }.getOrNull()
+
+    suspend fun installOnlineDesktop(id: String) {
+        val d = OnlineDesktops.spec(id)
+        val release = onlineReleases[d.repo] ?: runCatching {
+            withContext(Dispatchers.IO) { Github.latestAny(d.repo, d.label, mirrorChoice, lastGoodMirror) }
+        }.getOrNull() ?: run { say("读不到 ${d.label} 的版本，换个线路再试"); return }
+        val asset = release.assets.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
+            ?: run { say("${d.label} 的最新版没有 APK，请用浏览器下载"); return }
+        installAsset(asset, d.label, "online-$id")
+    }
+
+    // ---- GitHub app search ----
+
+    fun changeAppSearchQuery(value: String) {
+        appSearchQuery = value
+    }
+
+    suspend fun searchGithubApps(query: String = appSearchQuery) {
+        if (appSearching) return
+        val q = query.trim().ifBlank { "tv launcher" }
+        appSearching = true
+        appSearchError = null
+        beginTask("搜索 GitHub 应用", "正在搜索 $q")
+        try {
+            val text = withContext(Dispatchers.IO) { Github.searchRepositories(q, mirrorChoice, lastGoodMirror) }
+            rememberMirror()
+            val repos = GithubSearch.repos(text)
+            val hits = withContext(Dispatchers.IO) {
+                repos.take(6).map { repo ->
+                    val release = runCatching {
+                        Github.latestAny(repo.repo, repo.name, mirrorChoice, lastGoodMirror)
+                    }.getOrNull()
+                    GithubAppHit(
+                        repo = repo.repo,
+                        name = repo.name,
+                        desc = repo.desc,
+                        url = repo.url,
+                        stars = repo.stars,
+                        tag = release?.tag.orEmpty(),
+                        asset = release?.assets?.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) },
+                    )
+                }
+            }
+            appSearchResults = hits
+            val message = if (hits.isEmpty()) "没有找到相关电视应用" else "找到 ${hits.size} 个仓库，${hits.count { it.asset != null }} 个带 APK"
+            log(message)
+            endTask(true, message)
+            say(message)
+        } catch (e: Exception) {
+            appSearchError = e.message ?: "搜索失败"
+            endTask(false, appSearchError.orEmpty())
+            say(appSearchError.orEmpty())
+        } finally {
+            appSearching = false
+        }
+    }
+
+    suspend fun installGithubApp(hit: GithubAppHit) {
+        val asset = hit.asset ?: run { say("这个仓库没有 APK 发布包，请用浏览器下载"); return }
+        installAsset(asset, hit.name, "search-${hit.repo.replace('/', '-')}")
+    }
+
+    /** Download any release APK and push it to the TV without touching its Home setting. */
+    private suspend fun installAsset(asset: ReleaseAsset, label: String, tag: String) {
+        val s = session ?: run { say("请先连接电视"); return }
+        beginTask("安装 $label", "准备 ${asset.name}")
+        push = PushState(stage = PushStage.Preparing, title = label, detail = "准备安装包")
+        val safeTag = tag.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val dest = File(app.cacheDir, "$safeTag.apk")
+        try {
+            if (!dest.isFile || dest.length() < 200_000) {
+                taskStep(0.02f, "正在下载 ${asset.name}")
+                withContext(Dispatchers.IO) {
+                    Github.download(asset, dest, mirrorChoice, lastGoodMirror) { sent, total ->
+                        progress(sent, total, "下载", weight = 0.5f)
+                    }
+                }
+                rememberMirror()
+            }
+            taskStep(0.52f, "正在推送到电视")
+            push = push.copy(stage = PushStage.Sending, detail = "正在推送到电视")
+            val report = withContext(Dispatchers.IO) {
+                Installer.install(
+                    client = s.client,
+                    local = dest,
+                    tag = safeTag,
+                    onProgress = { sent, total -> progress(sent, total, "推送", weight = 0.45f, offset = 0.5f) },
+                    onStage = { stage -> main.post { push = push.copy(detail = stage) } },
+                )
+            }
+            log(report.raw.take(400))
+            if (!report.ok) {
+                val message = report.note ?: installFailure(report.raw)
+                push = push.copy(stage = PushStage.Failed, detail = message, raw = report.raw)
+                endTask(false, message)
+                say(message)
+                return
+            }
+            push = push.copy(stage = PushStage.Done, detail = "已安装 $label", progress = 1f, raw = report.raw)
+            endTask(true, "已安装 $label")
+            say("已安装 $label")
+        } catch (e: Exception) {
+            val message = e.message ?: "安装失败"
+            log(message)
+            push = push.copy(stage = PushStage.Failed, detail = message)
+            endTask(false, message)
+            say(message)
+        }
+    }
+
     suspend fun installDesktop(specId: String, flavor: String) {
         val s = session ?: run { say("请先连接电视"); return }
         val spec = runCatching { DesktopCatalog.spec(specId) }.getOrNull() ?: return
@@ -1056,11 +1331,12 @@ class ToolState(private val app: Context) {
         runCatching { withContext(Dispatchers.IO) { TvOps.key(s.client, code) } }
     }
 
-    suspend fun sendText(value: String) {
+    suspend fun sendText(value: String, search: Boolean = false) {
         val s = session ?: return
         if (value.isBlank()) return
-        runCatching { withContext(Dispatchers.IO) { TvOps.text(s.client, value) } }
-            .onFailure { say("电视不支持输入") }
+        runCatching { withContext(Dispatchers.IO) { TvOps.text(s.client, value, search) } }
+            .onSuccess { if (!it.startsWith("已")) say(it) else log(it) }
+            .onFailure { say(it.message ?: "电视不支持输入") }
     }
 
     fun resetPush() {

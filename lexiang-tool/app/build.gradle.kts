@@ -14,8 +14,8 @@ android {
         applicationId = "com.lexiang.tv.tool"
         minSdk = 24
         targetSdk = 34
-        versionCode = 12
-        versionName = "1.4.7"
+        versionCode = 13
+        versionName = "1.4.8"
     }
 
     buildFeatures {

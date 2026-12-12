@@ -22,6 +22,9 @@ data class Mirror(
 
     /** A `browser_download_url` from the API, routed through this mirror. */
     fun asset(url: String): String = prefix + url
+
+    /** Any absolute GitHub URL (raw image, search API, release page) through this mirror. */
+    fun wrap(url: String): String = prefix + url
 }
 
 object Mirrors {

@@ -5,6 +5,7 @@ import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 
 /**
  * Finds the newest release of a desktop project and fetches its APK.
@@ -237,6 +238,36 @@ object Github {
         val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
         val finalUrl = connection.url?.toString() ?: url
         return finalUrl to text
+    }
+
+    /** Read a release from any repository, not just the two bundled launchers. */
+    fun latestAny(repo: String, label: String, picked: String?, lastGoodId: String?): DesktopRelease {
+        val page = "https://github.com/$repo"
+        return latest(DesktopSpec("_any", label, repo, page, ""), picked, lastGoodId)
+    }
+
+    /** Raw JSON from GitHub repository search, routed through the same mirrors as releases. */
+    fun searchRepositories(query: String, picked: String?, lastGoodId: String?): String {
+        val term = query.trim() + " android tv"
+        val url = "https://api.github.com/search/repositories?q=" +
+            URLEncoder.encode(term, "UTF-8") + "&sort=stars&per_page=8"
+        var last: Exception? = null
+        for (mirror in Mirrors.order(picked, lastGoodId)) {
+            if ("api:${mirror.id}" in dead) continue
+            val attempt = runCatching { getText(mirror.wrap(url), 15_000) }
+            attempt.getOrNull()?.let {
+                lastGood = mirror.id
+                return it
+            }
+            last = attempt.exceptionOrNull() as? Exception ?: last
+        }
+        throw AdbException("搜索失败：${last?.message ?: "所有线路都不通"}")
+    }
+
+    /** Bytes from a raw URL (used for desktop thumbnails), through a mirror. */
+    fun bytes(url: String, timeoutMs: Int = 20_000): ByteArray {
+        val connection = open(url, 12_000, timeoutMs)
+        return connection.inputStream.use { it.readBytes() }
     }
 
     private fun open(url: String, connectMs: Int, readMs: Int): HttpURLConnection {

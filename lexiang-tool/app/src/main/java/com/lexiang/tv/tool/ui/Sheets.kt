@@ -336,6 +336,7 @@ private fun Faq(q: String, a: String) {
 @Composable
 fun RemoteSheet(state: ToolState, scope: CoroutineScope, onDismiss: () -> Unit) {
     var text by remember { mutableStateOf("") }
+    var syncSearch by remember { mutableStateOf(true) }
     Sheet(onDismiss) {
         SheetHeader("遥控器", "手机就是电视遥控", onDismiss)
         Column(
@@ -385,7 +386,24 @@ fun RemoteSheet(state: ToolState, scope: CoroutineScope, onDismiss: () -> Unit) 
             }
 
             Spacer(Modifier.height(22.dp))
-            SectionTitle("在电视上输入", "搜索时用")
+            SectionTitle("在电视上输入", "中文也可以，搜索框同步")
+            Spacer(Modifier.height(9.dp))
+            Row(
+                Modifier.clickable { syncSearch = !syncSearch },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    Modifier
+                        .size(18.dp)
+                        .background(if (syncSearch) Ink.amber else Ink.bgSoft, RoundedCornerShape(5.dp))
+                        .border(1.dp, if (syncSearch) Ink.amber else Ink.line, RoundedCornerShape(5.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (syncSearch) GlyphIcon(Glyph.Check, Color.White, 12.dp)
+                }
+                Spacer(Modifier.width(8.dp))
+                Label("直接同步到电视搜索框", size = 11.sp, color = Ink.dim)
+            }
             Spacer(Modifier.height(9.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
@@ -409,12 +427,17 @@ fun RemoteSheet(state: ToolState, scope: CoroutineScope, onDismiss: () -> Unit) 
                     )
                 }
                 Spacer(Modifier.width(9.dp))
-                PrimaryButton("发送", Modifier.width(88.dp)) {
-                    scope.launch { state.sendText(text); text = "" }
+                PrimaryButton(if (syncSearch) "搜索" else "发送", Modifier.width(88.dp)) {
+                    scope.launch { state.sendText(text, syncSearch); text = "" }
                 }
             }
             Spacer(Modifier.height(10.dp))
-            Label("遥控器只对已连接的电视生效，按键有约半秒延迟。文字输入仅支持英文与数字。", size = 10.sp, color = Ink.faint)
+            Label(
+                "中文可通过电视搜索或剪贴板送达；关闭同步则直接输入到当前焦点。遥控器只对已连接的电视生效，按键有约半秒延迟。",
+                size = 10.sp,
+                color = Ink.faint,
+                lineHeight = 14.sp,
+            )
         }
     }
 }

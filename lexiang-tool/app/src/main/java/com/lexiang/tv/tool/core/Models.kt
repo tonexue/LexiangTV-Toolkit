@@ -175,6 +175,79 @@ object DesktopCatalog {
     }
 }
 
+/** A curated GitHub desktop that gets its own detail page with a screenshot and introduction. */
+data class OnlineDesktop(
+    val id: String,
+    val label: String,
+    val repo: String,
+    val page: String,
+    val branch: String,
+    val thumbPath: String,
+    val intro: String,
+    val tags: String,
+) {
+    val thumbUrl: String get() = "https://raw.githubusercontent.com/$repo/$branch/$thumbPath"
+}
+
+object OnlineDesktops {
+    val all = listOf(
+        OnlineDesktop(
+            "gentv", "GenTV", "Elaine-Lynn/GenTV", "https://github.com/Elaine-Lynn/GenTV",
+            "main", "docs/media/readme/screenshots/tv/01-alpine-lake.png",
+            "无广告 Android TV 桌面，自带手机端遥控、应用管理、壁纸与桌面清理。",
+            "无广告 · 手机遥控 · 壁纸",
+        ),
+        OnlineDesktop(
+            "quiettv", "Quiet TV", "BeatsAD/quiet-tv", "https://github.com/BeatsAD/quiet-tv",
+            "main", "docs/assets/home.png",
+            "面向国内电视的轻量桌面，支持应用配置、可恢复精简与机型验证。",
+            "国产适配 · 轻量 · 可恢复",
+        ),
+        OnlineDesktop(
+            "freemytv", "Free My TV", "simbasjungles/free-my-tv", "https://github.com/simbasjungles/free-my-tv",
+            "main", ".github/preview.webp",
+            "Google TV / webOS / Tizen 通用无广告桌面，一键还原原生界面。",
+            "跨平台 · 无广告 · 一键还原",
+        ),
+        OnlineDesktop(
+            "cleanyourtv", "Clean Your TV", "Gathin23/cleanyourtv", "https://github.com/Gathin23/cleanyourtv",
+            "main", "docs/focus-2-up-netflix.png",
+            "通过 Wi-Fi 精简 Android / Google TV，并带来 Apple TV 风格桌面。",
+            "精简 · Apple TV 风格 · 社区热门",
+        ),
+    )
+
+    fun spec(id: String): OnlineDesktop = all.first { it.id == id }
+}
+
+/** One GitHub repository hit in the online app search. */
+data class GithubRepoHit(
+    val repo: String,
+    val name: String,
+    val desc: String,
+    val url: String,
+    val stars: Int,
+)
+
+data class GithubAppHit(
+    val repo: String,
+    val name: String,
+    val desc: String,
+    val url: String,
+    val stars: Int,
+    val tag: String,
+    val asset: ReleaseAsset?,
+)
+
+/** The self-update offered by the app's own GitHub release. */
+data class AppUpdate(
+    val tag: String,
+    val version: String,
+    val notes: String,
+    val asset: ReleaseAsset,
+    val page: String,
+)
+
 /** Any launcher on the TV can be the guard target, not just the bundled desktops. */
 data class GuardTarget(
     val pkg: String,

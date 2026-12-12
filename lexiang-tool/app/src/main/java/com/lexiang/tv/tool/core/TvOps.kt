@@ -601,9 +601,46 @@ object TvOps {
         client.shell("input keyevent $code", 12_000)
     }
 
-    fun text(client: AdbClient, value: String) {
+    /**
+     * Types into the focused TV field, or opens the TV's global search with [value].
+     *
+     * `input text` cannot carry Chinese; the search Intent and the clipboard fallback can. The
+     * return value is a short status for the phone UI, and a failure throws so the caller can tell
+     * the owner which route is missing on their firmware.
+     */
+    fun text(client: AdbClient, value: String, search: Boolean = false): String {
+        if (value.isBlank()) return "没有输入内容"
+        val ascii = value.all { it.code in 32..126 }
+        if (search || !ascii) {
+            val intents = listOf(
+                "am start -a android.search.action.SEARCH --es query ${quote(value)}",
+                "am start -a android.intent.action.SEARCH --es query ${quote(value)}",
+            )
+            for (cmd in intents) {
+                val out = runCatching { client.shell(cmd, 15_000) }.getOrNull() ?: continue
+                val bad = out.contains("Error", ignoreCase = true) ||
+                    out.contains("not found", ignoreCase = true) ||
+                    out.contains("unable", ignoreCase = true)
+                if (!bad) return "已在电视打开搜索：$value"
+            }
+            // Android 13+ exposes a clipboard command; PASTE is keyevent 279.
+            val clip = runCatching { client.shell("cmd clipboard set-text ${quote(value)}", 15_000) }.getOrNull()
+            if (clip != null && !clip.contains("Error", ignoreCase = true) &&
+                !clip.contains("unknown", ignoreCase = true)
+            ) {
+                runCatching { client.shell("input keyevent 279", 12_000) }
+                return "已将「$value」送到电视输入框并粘贴"
+            }
+            if (ascii) return typeAscii(client, value)
+            throw AdbException("这台电视不支持中文直接输入；请换英文/拼音，或在电视应用里手动粘贴")
+        }
+        return typeAscii(client, value)
+    }
+
+    private fun typeAscii(client: AdbClient, value: String): String {
         val escaped = value.replace(" ", "%s").replace("'", "")
         client.shell("input text ${quote(escaped)}", 15_000)
+        return "已输入"
     }
 
     // ---- parse ----

@@ -44,6 +44,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.lexiang.tv.tool.BuildConfig
 import com.lexiang.tv.tool.R
 import com.lexiang.tv.tool.core.DesktopCatalog
 import com.lexiang.tv.tool.core.SavedDevice
@@ -65,6 +66,8 @@ fun HomeScreen(
     onRemote: () -> Unit,
     onTab: (Int) -> Unit,
     onDesktop: (String) -> Unit,
+    onOnlineDesktops: () -> Unit,
+    onGithubApps: () -> Unit,
     onCandidates: () -> Unit,
     onReport: () -> Unit,
     onLogs: () -> Unit,
@@ -73,6 +76,8 @@ fun HomeScreen(
     val info = state.info
     val memory = state.memory
     val storage = state.storage
+
+    LaunchedEffect(Unit) { state.checkUpdate() }
 
     Column(
         Modifier
@@ -88,6 +93,13 @@ fun HomeScreen(
                 Label("乐享电视管家", size = 19.sp, weight = FontWeight.Bold)
                 Spacer(Modifier.height(2.dp))
                 Label("LEXIANG TV MANAGER", size = 9.sp, color = Ink.faint, letterSpacing = 2.2.sp)
+                Spacer(Modifier.height(3.dp))
+                Label(
+                    "soogen：电视清理 | 应用管理 | 桌面更换 一键操作",
+                    size = 9.sp,
+                    color = Ink.amberSoft,
+                    maxLines = 1,
+                )
             }
             Box(
                 Modifier
@@ -101,6 +113,9 @@ fun HomeScreen(
 
         Spacer(Modifier.height(16.dp))
         TaskPanel(state)
+
+        Spacer(Modifier.height(12.dp))
+        UpdateCard(state, scope)
 
         Spacer(Modifier.height(14.dp))
 
@@ -234,6 +249,23 @@ fun HomeScreen(
         Spacer(Modifier.height(22.dp))
         SectionTitle("在线桌面", "GitHub 最新版本")
         Spacer(Modifier.height(8.dp))
+        Card(
+            Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onOnlineDesktops),
+        ) {
+            Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                GlyphBadge(Glyph.Spark, Ink.amberSoft, 38.dp)
+                Spacer(Modifier.width(11.dp))
+                Column(Modifier.weight(1f)) {
+                    Label("发现更多桌面", size = 13.sp, weight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(3.dp))
+                    Label("GenTV · Quiet TV · Free My TV · Clean Your TV", size = 9.sp, color = Ink.faint, maxLines = 1)
+                }
+                GlyphIcon(Glyph.ArrowRight, Ink.faint, 15.dp)
+            }
+        }
+        Spacer(Modifier.height(9.dp))
         DesktopCatalog.specs.forEach { spec ->
             val release = state.releases[spec.id]
             Card(
@@ -355,6 +387,8 @@ fun HomeScreen(
             ToolTile("安装 APK", "从手机装到电视", Glyph.Box, Ink.blue, Modifier.weight(1f)) { onTab(2) }
             ToolTile("应用管理", "停用 · 卸载预装", Glyph.Grid, Ink.amberSoft, Modifier.weight(1f)) { onTab(3) }
         }
+        Spacer(Modifier.height(10.dp))
+        ToolTile("GitHub 应用搜索", "搜电视应用并直接安装", Glyph.Search, Ink.violet, Modifier.fillMaxWidth()) { onGithubApps() }
 
         if (state.saved.isNotEmpty()) {
             Spacer(Modifier.height(22.dp))
@@ -387,6 +421,65 @@ fun HomeScreen(
 
         Spacer(Modifier.height(16.dp))
         AuthorCard(state)
+    }
+}
+
+/** Self-update card: checks the app's own GitHub release and installs the new APK in place. */
+@Composable
+private fun UpdateCard(state: ToolState, scope: CoroutineScope) {
+    val u = state.update
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                GlyphBadge(Glyph.Download, Ink.blue, 36.dp)
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Label("在线更新", size = 13.sp, weight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(3.dp))
+                    Label(
+                        if (u == null) "当前版本 ${BuildConfig.VERSION_NAME} · 发现新版可直接升级"
+                        else "发现新版本 ${u.version}",
+                        size = 10.sp,
+                        color = if (u == null) Ink.faint else Ink.amberSoft,
+                    )
+                }
+                if (u == null) {
+                    GhostButton(
+                        text = if (state.updateChecking) "检查中…" else "检查",
+                        modifier = Modifier.width(72.dp),
+                        enabled = !state.updateChecking,
+                        onClick = { scope.launch { state.checkUpdate(true) } },
+                    )
+                }
+            }
+
+            u?.let { update ->
+                Spacer(Modifier.height(10.dp))
+                Label(update.notes, size = 10.sp, color = Ink.dim, lineHeight = 15.sp)
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PrimaryButton(
+                        text = when {
+                            state.updateDownloading -> "下载中…"
+                            state.updateReady -> "安装"
+                            else -> "下载更新"
+                        },
+                        modifier = Modifier.weight(1f),
+                        enabled = !state.updateDownloading,
+                        busy = state.updateDownloading,
+                        onClick = {
+                            if (state.updateReady) state.installUpdate()
+                            else scope.launch { state.downloadUpdate() }
+                        },
+                    )
+                    GhostButton("跳过", Modifier.width(72.dp)) { state.skipUpdate() }
+                }
+            }
+            state.updateError?.let { error ->
+                Spacer(Modifier.height(8.dp))
+                Label(error, size = 9.sp, color = Ink.red, lineHeight = 13.sp)
+            }
+        }
     }
 }
 
