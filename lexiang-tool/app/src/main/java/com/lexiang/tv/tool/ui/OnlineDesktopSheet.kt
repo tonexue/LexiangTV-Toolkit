@@ -27,6 +27,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.lexiang.tv.tool.core.Github
 import com.lexiang.tv.tool.core.OnlineDesktops
 import com.lexiang.tv.tool.core.ToolState
 import kotlinx.coroutines.CoroutineScope
@@ -69,18 +70,19 @@ fun OnlineDesktopSheet(
                 Card(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(14.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            val thumb = state.thumbnails[desktop.id]
-                            if (thumb != null) {
+                            // Prefer the project's real launcher icon; fall back to a generic badge.
+                            val icon = state.appIcons[desktop.id]
+                            if (icon != null) {
                                 androidx.compose.foundation.Image(
-                                    bitmap = thumb,
-                                    contentDescription = "${desktop.label} 桌面预览",
+                                    bitmap = icon,
+                                    contentDescription = "${desktop.label} 应用图标",
                                     modifier = Modifier
-                                        .size(width = 92.dp, height = 66.dp)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .border(1.dp, Ink.line, RoundedCornerShape(12.dp)),
+                                        .size(58.dp)
+                                        .clip(RoundedCornerShape(13.dp))
+                                        .border(1.dp, Ink.line, RoundedCornerShape(13.dp)),
                                 )
                             } else {
-                                GlyphBadge(Glyph.Tv, Ink.blue, 66.dp)
+                                GlyphBadge(Glyph.Tv, Ink.blue, 58.dp)
                             }
                             Spacer(Modifier.width(11.dp))
                             Column(Modifier.weight(1f)) {
@@ -91,9 +93,26 @@ fun OnlineDesktopSheet(
                                 Label(desktop.tags, size = 9.sp, color = Ink.amberSoft)
                             }
                         }
+                        // Screenshot preview below the icon/title row, only when it loaded.
+                        state.thumbnails[desktop.id]?.let { thumb ->
+                            Spacer(Modifier.height(9.dp))
+                            androidx.compose.foundation.Image(
+                                bitmap = thumb,
+                                contentDescription = "${desktop.label} 界面截图",
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(120.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .border(1.dp, Ink.line, RoundedCornerShape(10.dp)),
+                            )
+                        }
                         Spacer(Modifier.height(9.dp))
                         Label(
-                            release?.let { "最新版本 ${it.tag}" } ?: "点击安装时自动检查版本",
+                            when {
+                                release == null -> "版本读取失败 · 安装时会自动重试"
+                                release.tag.isNotBlank() -> "最新版本 ${release.tag}${if (!hasApk) " · 将查找历史 APK" else ""}"
+                                else -> "点击安装时自动检查版本"
+                            },
                             size = 9.sp,
                             color = if (release == null) Ink.faint else Ink.mint,
                         )
@@ -107,7 +126,7 @@ fun OnlineDesktopSheet(
                             PrimaryButton(
                                 text = "安装到电视",
                                 modifier = Modifier.weight(1.2f),
-                                enabled = hasApk && state.isConnected && !state.task.running,
+                                enabled = state.isConnected && !state.task.running,
                                 onClick = { scope.launch { state.installOnlineDesktop(desktop.id) } },
                             )
                         }
@@ -123,7 +142,8 @@ fun OnlineDesktopSheet(
                     Label(
                         "· 这里只安装 APK，不会改动电视的默认桌面。\n" +
                             "· 装好后到首页「桌面候选」选它作为守护目标，再设为主页。\n" +
-                            "· Clean Your TV 以清理脚本为主，Latest Release 可能没有 APK，请用 GitHub 页面获取。",
+                            "· 最新版若没带 APK，会自动到最近 ${Github.HISTORY_LIMIT} 个历史版本里查找。\n" +
+                            "· 都没有 APK 的项目（如 Clean Your TV 只发布脚本），请点 GitHub 到页面手动下载。",
                         size = 10.sp,
                         color = Ink.dim,
                         lineHeight = 16.sp,
