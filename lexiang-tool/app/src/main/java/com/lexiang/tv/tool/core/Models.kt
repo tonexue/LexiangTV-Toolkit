@@ -185,8 +185,12 @@ data class OnlineDesktop(
     val thumbPath: String,
     val intro: String,
     val tags: String,
+    /** Real launcher icon paths inside the repo, tried in order before falling back to the owner avatar. */
+    val iconPaths: List<String> = emptyList(),
+    val ownerAvatar: String = "",
 ) {
     val thumbUrl: String get() = "https://raw.githubusercontent.com/$repo/$branch/$thumbPath"
+    fun iconUrls(): List<String> = iconPaths.map { "https://raw.githubusercontent.com/$repo/$branch/$it" } + ownerAvatar
 }
 
 object OnlineDesktops {
@@ -196,24 +200,32 @@ object OnlineDesktops {
             "main", "docs/media/readme/screenshots/tv/01-alpine-lake.png",
             "无广告 Android TV 桌面，自带手机端遥控、应用管理、壁纸与桌面清理。",
             "无广告 · 手机遥控 · 壁纸",
+            listOf("launcher/app/src/main/res/mipmap-nodpi/ic_launcher.png"),
+            "https://avatars.githubusercontent.com/u/348848140?v=4",
         ),
         OnlineDesktop(
             "quiettv", "Quiet TV", "BeatsAD/quiet-tv", "https://github.com/BeatsAD/quiet-tv",
-            "main", "docs/assets/home.png",
+            "main", "docs/assets/home-1.3.0.png",
             "面向国内电视的轻量桌面，支持应用配置、可恢复精简与机型验证。",
             "国产适配 · 轻量 · 可恢复",
+            listOf("app/src/main/res/drawable-nodpi/quiettv_launcher.png", "docs/assets/cover.png"),
+            "https://avatars.githubusercontent.com/u/31951556?v=4",
         ),
         OnlineDesktop(
             "freemytv", "Free My TV", "simbasjungles/free-my-tv", "https://github.com/simbasjungles/free-my-tv",
-            "main", ".github/preview.webp",
+            "main", "docs/assets/icon-512.png",
             "Google TV / webOS / Tizen 通用无广告桌面，一键还原原生界面。",
             "跨平台 · 无广告 · 一键还原",
+            listOf("app/res/drawable-nodpi/icon.png", "docs/assets/icon-512.png"),
+            "https://avatars.githubusercontent.com/u/192837953?v=4",
         ),
         OnlineDesktop(
             "cleanyourtv", "Clean Your TV", "Gathin23/cleanyourtv", "https://github.com/Gathin23/cleanyourtv",
             "main", "docs/focus-2-up-netflix.png",
             "通过 Wi-Fi 精简 Android / Google TV，并带来 Apple TV 风格桌面。",
             "精简 · Apple TV 风格 · 社区热门",
+            emptyList(),
+            "https://avatars.githubusercontent.com/u/94786511?v=4",
         ),
     )
 
@@ -237,6 +249,7 @@ data class GithubAppHit(
     val stars: Int,
     val tag: String,
     val asset: ReleaseAsset?,
+    val fromHistory: Boolean = false,
 )
 
 /** The self-update offered by the app's own GitHub release. */
