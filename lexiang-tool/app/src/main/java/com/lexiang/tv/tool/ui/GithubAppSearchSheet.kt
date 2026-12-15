@@ -113,7 +113,14 @@ fun GithubAppSearchSheet(
                         Label(hit.desc, size = 10.sp, color = Ink.dim, lineHeight = 14.sp, maxLines = 2)
                         if (hit.tag.isNotBlank()) {
                             Spacer(Modifier.height(5.dp))
-                            Label("版本 ${hit.tag}", size = 9.sp, color = Ink.mint)
+                            Label(
+                                "版本 ${hit.tag}${if (hit.fromHistory) " · 历史版本" else ""}",
+                                size = 9.sp,
+                                color = if (hit.fromHistory) Ink.amberSoft else Ink.mint,
+                            )
+                        } else if (hit.asset == null) {
+                            Spacer(Modifier.height(5.dp))
+                            Label("未找到 APK，点安装会搜索历史版本", size = 9.sp, color = Ink.faint)
                         }
                         Spacer(Modifier.height(10.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -123,9 +130,9 @@ fun GithubAppSearchSheet(
                                 onClick = { openUrl(state, hit.url) },
                             )
                             PrimaryButton(
-                                text = if (hit.asset != null) "安装到电视" else "无 APK",
+                                text = "安装到电视",
                                 modifier = Modifier.weight(1.2f),
-                                enabled = hit.asset != null && state.isConnected && !state.task.running,
+                                enabled = state.isConnected && !state.task.running,
                                 onClick = { scope.launch { state.installGithubApp(hit) } },
                             )
                         }
