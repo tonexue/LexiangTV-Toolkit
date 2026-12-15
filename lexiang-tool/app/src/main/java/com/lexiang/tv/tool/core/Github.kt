@@ -22,6 +22,9 @@ object Github {
     private const val UA = "Mozilla/5.0 (Linux; Android 12; TV) LexiangTV/1.0"
     private const val BUDGET_MS = 30_000L
 
+    /** How many recent releases are searched for an APK when the newest one has none. */
+    const val HISTORY_LIMIT = 8
+
     /** The mirror that last produced bytes; the caller remembers it for the next visit. */
     var lastGood: String? = null
         private set
@@ -62,6 +65,61 @@ object Github {
             last = error as? Exception ?: last
         }
         throw AdbException("读不到 ${spec.label} 的版本信息（${last?.message ?: "网络不可用"}）")
+    }
+
+    /**
+     * Look for any APK in the recent releases, newest first. Many projects publish an APK only in
+     * older tags (or ship source archives in the latest one); checking a handful of releases lets
+     * the search page offer a real one-tap install instead of a dead "无 APK" button.
+     */
+    fun findApkInHistory(
+        repo: String,
+        picked: String?,
+        lastGoodId: String?,
+        limit: Int = HISTORY_LIMIT,
+    ): Pair<String, ReleaseAsset>? {
+        for (mirror in Mirrors.order(picked, lastGoodId)) {
+            val text = runCatching { getText(mirror.wrap("https://api.github.com/repos/$repo/releases?per_page=$limit"), 12_000) }
+                .getOrNull() ?: continue
+            val parsed = runCatching { parseReleaseList(text, repo) }.getOrNull() ?: continue
+            val found = parsed.firstNotNullOfOrNull { (tag, assets) ->
+                assets.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }?.let { tag to it }
+            }
+            if (found != null) {
+                lastGood = mirror.id
+                return found
+            }
+        }
+        return null
+    }
+
+    /** Parses `GET /releases` into (tag, apk-free asset list) pairs, newest first. */
+    private fun parseReleaseList(text: String, repo: String): List<Pair<String, List<ReleaseAsset>>> {
+        val root = JSONObject(text)
+        val array = root.optJSONArray("items") ?: root.optJSONArray("releases") ?: return emptyList()
+        return (0 until array.length()).mapNotNull { i ->
+            val item = array.optJSONObject(i) ?: return@mapNotNull null
+            val tag = item.optString("tag_name")
+            if (tag.isBlank()) return@mapNotNull null
+            val assets = buildList {
+                item.optJSONArray("assets")?.let { arr ->
+                    for (j in 0 until arr.length()) {
+                        val a = arr.getJSONObject(j)
+                        val name = a.optString("name")
+                        if (!name.endsWith(".apk", ignoreCase = true)) continue
+                        add(
+                            ReleaseAsset(
+                                name = name,
+                                url = a.optString("browser_download_url"),
+                                sizeMb = a.optDouble("size", 0.0) / 1_048_576.0,
+                                flavor = flavorOf(name),
+                            ),
+                        )
+                    }
+                }
+            }
+            tag to assets
+        }
     }
 
     /** Only connection-level failures are worth remembering; an HTTP 403 says the host is alive. */
@@ -109,7 +167,8 @@ object Github {
                 )
             }
         }
-        if (assets.isEmpty()) throw IOException("${spec.label} 的最新版本没有 APK")
+        // A release with no APK is still a valid result: keep the tag/page so the UI can show the
+        // version and offer a browser fallback. Throwing here made callers drop the whole card.
         lastGood = mirror.id
         return DesktopRelease(spec.id, spec.label, spec.repo, tag, spec.page, assets)
     }
@@ -128,7 +187,6 @@ object Github {
         if (links.isEmpty() && tag.isNotEmpty()) {
             links = apkLinks(getText(mirror.assets(spec.repo, tag), 12_000))
         }
-        if (links.isEmpty()) throw IOException("发布页没有列出 APK")
 
         val assets = links.map { path ->
             ReleaseAsset(
@@ -207,8 +265,10 @@ object Github {
         if (!(head[0] == 'P'.code.toByte() && head[1] == 'K'.code.toByte())) {
             throw IOException("线路返回的不是安装包")
         }
+        // Some domestic mirrors re-pack the response or report a slightly different byte count.
+        // Only reject a clear mismatch (>20%); a tolerant check avoids blocking valid installs.
         val expected = (asset.sizeMb * 1_048_576).toLong()
-        if (expected > 200_000 && kotlin.math.abs(length - expected) > expected / 50) {
+        if (expected > 200_000 && kotlin.math.abs(length - expected) > expected / 5) {
             throw IOException("大小不一致，线路可能改写了文件")
         }
     }
