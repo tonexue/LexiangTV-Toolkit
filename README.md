@@ -2,7 +2,7 @@
 
 面向 Android TV / 电视盒子的电脑端管理工具。通过 Wi-Fi ADB 连接电视，完成应用安装卸载、桌面守护、默认桌面设置、开机直达、无障碍设置入口和系统诊断。
 
-当前版本：**1.4.8**（`lexiang-tool/app/build.gradle.kts`）。
+当前版本：**1.4.9**（`lexiang-tool/app/build.gradle.kts`）。
 
 ## 界面说明书
 
