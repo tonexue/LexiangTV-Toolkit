@@ -88,6 +88,7 @@ class ToolState(private val app: Context) {
     var onlineReleases by mutableStateOf<Map<String, DesktopRelease>>(emptyMap()); private set
     var onlineLoading by mutableStateOf(false); private set
     var thumbnails by mutableStateOf<Map<String, ImageBitmap>>(emptyMap()); private set
+    var appIcons by mutableStateOf<Map<String, ImageBitmap>>(emptyMap()); private set
 
     // ---- GitHub app search ----
     var appSearchQuery by mutableStateOf(""); private set
@@ -720,8 +721,18 @@ class ToolState(private val app: Context) {
             }
             rememberMirror()
             onlineReleases = loaded.associateBy { it.repo }
-            loadThumbs()
-            val message = "已获取 ${loaded.size} 个在线桌面的版本"
+            // Icons and screenshots come from raw.githubusercontent.com and are often slower than
+            // the API. Load them independently so a failed image never hides the whole card.
+            withContext(Dispatchers.IO) {
+                loadAppIcons()
+                loadThumbs()
+            }
+            val failed = OnlineDesktops.all.size - loaded.size
+            val message = if (failed == 0) {
+                "已获取 ${loaded.size} 个在线桌面的版本"
+            } else {
+                "已获取 ${loaded.size} 个在线桌面版本，$failed 个读取失败（可点 GitHub 查看）"
+            }
             log(message)
             endTask(true, message)
             say(message)
@@ -734,25 +745,47 @@ class ToolState(private val app: Context) {
         }
     }
 
-    suspend fun loadThumbs() = withContext(Dispatchers.IO) {
+    /** Load each desktop's real launcher icon, trying repo icon paths then the owner avatar. */
+    suspend fun loadAppIcons() = withContext(Dispatchers.IO) {
         val loaded = mutableMapOf<String, ImageBitmap>()
         for (d in OnlineDesktops.all) {
-            for (mirror in Mirrors.order(mirrorChoice, lastGoodMirror)) {
-                val bytes = runCatching { Github.bytes(mirror.wrap(d.thumbUrl), 15_000) }.getOrNull() ?: continue
-                val bitmap = decodeThumb(bytes) ?: continue
+            for (iconUrl in d.iconUrls()) {
+                if (iconUrl.isBlank()) continue
+                val bytes = fetchImage(iconUrl) ?: continue
+                val bitmap = decodeThumb(bytes, square = true) ?: continue
                 loaded[d.id] = bitmap
                 break
             }
         }
+        if (loaded.isNotEmpty()) withContext(Dispatchers.Main) { appIcons = appIcons + loaded }
+    }
+
+    /** Try every mirror for one image; a 403 on one line must not kill the others. */
+    private fun fetchImage(url: String): ByteArray? {
+        for (mirror in Mirrors.order(mirrorChoice, lastGoodMirror)) {
+            runCatching { Github.bytes(mirror.wrap(url), 12_000) }.getOrNull()?.let { return it }
+        }
+        return null
+    }
+
+    suspend fun loadThumbs() = withContext(Dispatchers.IO) {
+        val loaded = mutableMapOf<String, ImageBitmap>()
+        for (d in OnlineDesktops.all) {
+            val bytes = fetchImage(d.thumbUrl) ?: continue
+            val bitmap = decodeThumb(bytes) ?: continue
+            loaded[d.id] = bitmap
+        }
         if (loaded.isNotEmpty()) withContext(Dispatchers.Main) { thumbnails = thumbnails + loaded }
     }
 
-    private fun decodeThumb(bytes: ByteArray): ImageBitmap? = runCatching {
+    private fun decodeThumb(bytes: ByteArray, square: Boolean = false): ImageBitmap? = runCatching {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+        val maxW = if (square) 192 else 480
+        val maxH = if (square) 192 else 320
         var sample = 1
-        while (bounds.outWidth / (sample * 2) > 480 || bounds.outHeight / (sample * 2) > 320) sample *= 2
+        while (bounds.outWidth / (sample * 2) > maxW || bounds.outHeight / (sample * 2) > maxH) sample *= 2
         BitmapFactory.decodeByteArray(
             bytes, 0, bytes.size,
             BitmapFactory.Options().apply { inSampleSize = sample },
@@ -764,9 +797,20 @@ class ToolState(private val app: Context) {
         val release = onlineReleases[d.repo] ?: runCatching {
             withContext(Dispatchers.IO) { Github.latestAny(d.repo, d.label, mirrorChoice, lastGoodMirror) }
         }.getOrNull() ?: run { say("读不到 ${d.label} 的版本，换个线路再试"); return }
-        val asset = release.assets.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
-            ?: run { say("${d.label} 的最新版没有 APK，请用浏览器下载"); return }
-        installAsset(asset, d.label, "online-$id")
+        var asset = release.assets.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
+        var label = d.label
+        if (asset == null) {
+            val found = withContext(Dispatchers.IO) {
+                Github.findApkInHistory(d.repo, mirrorChoice, lastGoodMirror)
+            }
+            if (found == null) {
+                say("${d.label} 最近 ${Github.HISTORY_LIMIT} 个版本都没有 APK，请到 GitHub 页面下载")
+                return
+            }
+            asset = found.second
+            label = "${d.label} ${found.first}"
+        }
+        installAsset(asset, label, "online-$id")
     }
 
     // ---- GitHub app search ----
@@ -790,14 +834,30 @@ class ToolState(private val app: Context) {
                     val release = runCatching {
                         Github.latestAny(repo.repo, repo.name, mirrorChoice, lastGoodMirror)
                     }.getOrNull()
+                    var asset = release?.assets?.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
+                    var tag = release?.tag.orEmpty()
+                    var fromHistory = false
+                    // The newest tag often ships only source archives. Look through recent releases
+                    // so a project with any APK still gets a working one-tap install button.
+                    if (asset == null) {
+                        val found = runCatching {
+                            Github.findApkInHistory(repo.repo, mirrorChoice, lastGoodMirror)
+                        }.getOrNull()
+                        if (found != null) {
+                            tag = found.first
+                            asset = found.second
+                            fromHistory = true
+                        }
+                    }
                     GithubAppHit(
                         repo = repo.repo,
                         name = repo.name,
                         desc = repo.desc,
                         url = repo.url,
                         stars = repo.stars,
-                        tag = release?.tag.orEmpty(),
-                        asset = release?.assets?.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) },
+                        tag = tag,
+                        asset = asset,
+                        fromHistory = fromHistory,
                     )
                 }
             }
@@ -816,8 +876,23 @@ class ToolState(private val app: Context) {
     }
 
     suspend fun installGithubApp(hit: GithubAppHit) {
-        val asset = hit.asset ?: run { say("这个仓库没有 APK 发布包，请用浏览器下载"); return }
-        installAsset(asset, hit.name, "search-${hit.repo.replace('/', '-')}")
+        var asset = hit.asset
+        var label = hit.name
+        if (asset == null) {
+            beginTask("查找安装包", "在 ${hit.repo} 的历史版本里找 APK")
+            val found = withContext(Dispatchers.IO) {
+                Github.findApkInHistory(hit.repo, mirrorChoice, lastGoodMirror)
+            }
+            if (found == null) {
+                val message = "这个仓库最近的 ${Github.HISTORY_LIMIT} 个版本都没有 APK，可打开 GitHub 页面手动下载"
+                endTask(false, message)
+                say(message)
+                return
+            }
+            asset = found.second
+            label = "${hit.name} ${found.first}"
+        }
+        installAsset(asset, label, "search-${hit.repo.replace('/', '-')}")
     }
 
     /** Download any release APK and push it to the TV without touching its Home setting. */
@@ -825,7 +900,9 @@ class ToolState(private val app: Context) {
         val s = session ?: run { say("请先连接电视"); return }
         beginTask("安装 $label", "准备 ${asset.name}")
         push = PushState(stage = PushStage.Preparing, title = label, detail = "准备安装包")
-        val safeTag = tag.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        // Key the cache by both tag and asset name so two versions/releases of the same repo
+        // never reuse each other's APK. This was a source of "install fails" on repeated searches.
+        val safeTag = "$tag-${asset.name}".replace(Regex("[^A-Za-z0-9._-]"), "_").take(120)
         val dest = File(app.cacheDir, "$safeTag.apk")
         try {
             if (!dest.isFile || dest.length() < 200_000) {
