@@ -49,19 +49,19 @@ if exist "%KS%" (
 
 cd /d "%ROOT%\lexiang-tv"
 
-set "APK=%ROOT%\lexiang-tv\app\build\outputs\apk\debug\app-debug.apk"
+set "APK=%ROOT%\lexiang-tv\app\build\outputs\apk\release\app-release.apk"
 if exist "%APK%" del "%APK%" >nul 2>&1
 
 echo  [1/2] 用本地缓存离线编译 ...
-call "%ROOT%\.toolchain\gradle-8.13\bin\gradle.bat" --offline assembleDebug
+call "%ROOT%\.toolchain\gradle-8.13\bin\gradle.bat" --offline assembleRelease
 if errorlevel 1 (
   echo.
   echo  离线缓存不完整，改用联网编译（首次会下载依赖，请保持网络）...
   echo.
-  call "%ROOT%\.toolchain\gradle-8.13\bin\gradle.bat" assembleDebug
+  call "%ROOT%\.toolchain\gradle-8.13\bin\gradle.bat" assembleRelease
 )
 
-set "APK=%ROOT%\lexiang-tv\app\build\outputs\apk\debug\app-debug.apk"
+set "APK=%ROOT%\lexiang-tv\app\build\outputs\apk\release\app-release.apk"
 if not exist "%APK%" (
   echo.
   echo  [失败] 没有生成 APK，请把上面的报错发给我。

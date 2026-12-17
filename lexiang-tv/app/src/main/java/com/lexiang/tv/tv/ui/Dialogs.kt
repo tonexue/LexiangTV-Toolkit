@@ -607,7 +607,7 @@ fun AboutDialog(state: TvState, onDismiss: () -> Unit) {
         }
         Spacer(Modifier.height(10.dp))
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Label("乐享电视管家 TV端 1.0.0 · 石家庄乐享自在科技有限公司", size = 10.sp, color = Tv.faint, maxLines = 1)
+            Label("乐享电视管家 TV端 1.0.0 · 抖音ID：🌈XUEZHITONG", size = 10.sp, color = Tv.faint, maxLines = 1)
             Spacer(Modifier.weight(1f))
             if (page != 0) {
                 TvButton("关闭", onDismiss, modifier = Modifier.focusRequester(closeFocus), primary = false, height = 36.dp, fontSize = 12.sp)

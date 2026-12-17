@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -118,13 +119,30 @@ private val ACTIVATE_KEYS = setOf(
     Key.ButtonA,
 )
 
-/** D-pad OK / Enter / Space activates the focused item. */
-private fun handleKey(event: KeyEvent, enabled: Boolean, onClick: () -> Unit): Boolean {
-    if (!enabled) return false
-    if (event.key in ACTIVATE_KEYS) {
-        if (event.type == KeyEventType.KeyUp) onClick()
+/**
+ * D-pad OK / Enter / Space activates the focused item.
+ *
+ * Fire on KeyDown, not KeyUp: on a TV remote the physical press-and-release can take 150-300 ms,
+ * and waiting for the release makes every click feel laggy. A timestamp guard swallows the
+ * auto-repeat events produced by holding a button, so one deliberate press still means one action.
+ */
+private fun handleKey(
+    event: KeyEvent,
+    enabled: Boolean,
+    lastTrigger: Long,
+    onTriggered: (Long) -> Unit,
+    onClick: () -> Unit,
+): Boolean {
+    if (!enabled || event.key !in ACTIVATE_KEYS) return false
+    if (event.type == KeyEventType.KeyDown) {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastTrigger >= 260L) {
+            onTriggered(now)
+            onClick()
+        }
         return true
     }
+    if (event.type == KeyEventType.KeyUp) return true
     return false
 }
 
@@ -149,8 +167,9 @@ fun TvSurface(
     content: @Composable BoxScope.(focused: Boolean) -> Unit,
 ) {
     var isFocused by remember { mutableStateOf(false) }
-    val scale by animateFloatAsState(if (isFocused) focusScale else 1f, tween(130), label = "tvScale")
-    val border by animateColorAsState(if (isFocused) focusedBorder else borderColor, tween(130), label = "tvBorder")
+    var lastTrigger by remember { mutableLongStateOf(0L) }
+    val scale by animateFloatAsState(if (isFocused) focusScale else 1f, tween(100), label = "tvScale")
+    val border by animateColorAsState(if (isFocused) focusedBorder else borderColor, tween(100), label = "tvBorder")
     val alpha = if (enabled) 1f else 0.42f
     val base = modifier
         .graphicsLayer {
@@ -169,7 +188,9 @@ fun TvSurface(
             if (onClick != null) {
                 Modifier
                     .focusable(enabled = enabled)
-                    .onKeyEvent { event -> handleKey(event, enabled, onClick) }
+                    .onKeyEvent { event ->
+                        handleKey(event, enabled, lastTrigger, { lastTrigger = it }, onClick)
+                    }
                     .pointerInput(enabled, onClick) {
                         detectTapGestures { if (enabled) onClick() }
                     }
