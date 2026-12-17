@@ -17,6 +17,8 @@ import androidx.core.content.FileProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -170,6 +172,8 @@ class ToolState(private val app: Context) {
     }
 
     /** Byte counters from downloading, pushing and installing all land in the same box. */
+    private val lastProgressAt = java.util.concurrent.atomic.AtomicLong(0L)
+
     private fun progress(
         sent: Long,
         total: Long,
@@ -179,6 +183,13 @@ class ToolState(private val app: Context) {
     ) {
         val value = if (total <= 0) 0f else (sent.toFloat() / total).coerceIn(0f, 1f)
         val detail = "$phase ${fmtBytes(sent)} / ${fmtBytes(total)}"
+        // A push reports every 4 KB and a race reports from several lines at once. Posting each
+        // one to the main thread floods Compose with recompositions; cap it to ~12 fps while
+        // still letting the final value through immediately.
+        val now = System.currentTimeMillis()
+        val finished = value >= 1f
+        if (!finished && now - lastProgressAt.get() < 80L) return
+        if (!lastProgressAt.compareAndSet(lastProgressAt.get(), now) && !finished) return
         main.post {
             if (push.stage == PushStage.Sending || push.stage == PushStage.Preparing) {
                 push = push.copy(stage = PushStage.Sending, progress = value, detail = detail)
@@ -589,13 +600,16 @@ class ToolState(private val app: Context) {
         releaseError = null
         beginTask("检查桌面版本", "正在读取最新版本，会自动切换线路")
         try {
-            val failures = mutableListOf<String>()
+            val failures = java.util.Collections.synchronizedList(mutableListOf<String>())
+            // All desktops are probed at once; a slow one no longer delays the others.
             val result = withContext(Dispatchers.IO) {
-                DesktopCatalog.specs.mapNotNull { spec ->
-                    runCatching { Github.latest(spec, mirrorChoice, lastGoodMirror) }
-                        .onFailure { failures += "${spec.label}：${it.message}" }
-                        .getOrNull()
-                }
+                DesktopCatalog.specs.map { spec ->
+                    async {
+                        runCatching { Github.latest(spec, mirrorChoice, lastGoodMirror) }
+                            .onFailure { failures += "${spec.label}：${it.message}" }
+                            .getOrNull()
+                    }
+                }.awaitAll().filterNotNull()
             }
             rememberMirror()
             releases = result.associateBy { it.id }
@@ -715,9 +729,11 @@ class ToolState(private val app: Context) {
         beginTask("在线桌面", "正在读取 4 个 GitHub 桌面项目")
         try {
             val loaded = withContext(Dispatchers.IO) {
-                OnlineDesktops.all.mapNotNull { d ->
-                    runCatching { Github.latestAny(d.repo, d.label, mirrorChoice, lastGoodMirror) }.getOrNull()
-                }
+                OnlineDesktops.all.map { d ->
+                    async {
+                        runCatching { Github.latestAny(d.repo, d.label, mirrorChoice, lastGoodMirror) }.getOrNull()
+                    }
+                }.awaitAll().filterNotNull()
             }
             rememberMirror()
             onlineReleases = loaded.associateBy { it.repo }
@@ -747,35 +763,42 @@ class ToolState(private val app: Context) {
 
     /** Load each desktop's real launcher icon, trying repo icon paths then the owner avatar. */
     suspend fun loadAppIcons() = withContext(Dispatchers.IO) {
-        val loaded = mutableMapOf<String, ImageBitmap>()
-        for (d in OnlineDesktops.all) {
-            for (iconUrl in d.iconUrls()) {
-                if (iconUrl.isBlank()) continue
-                val bytes = fetchImage(iconUrl) ?: continue
-                val bitmap = decodeThumb(bytes, square = true) ?: continue
-                loaded[d.id] = bitmap
-                break
+        val pairs = OnlineDesktops.all.map { d ->
+            async {
+                for (iconUrl in d.iconUrls()) {
+                    if (iconUrl.isBlank()) continue
+                    val bytes = fetchImage(iconUrl) ?: continue
+                    val bitmap = decodeThumb(bytes, square = true) ?: continue
+                    return@async d.id to bitmap
+                }
+                null
             }
-        }
-        if (loaded.isNotEmpty()) withContext(Dispatchers.Main) { appIcons = appIcons + loaded }
+        }.awaitAll().filterNotNull()
+        if (pairs.isNotEmpty()) withContext(Dispatchers.Main) { appIcons = appIcons + pairs.toMap() }
     }
 
-    /** Try every mirror for one image; a 403 on one line must not kill the others. */
-    private fun fetchImage(url: String): ByteArray? {
-        for (mirror in Mirrors.order(mirrorChoice, lastGoodMirror)) {
-            runCatching { Github.bytes(mirror.wrap(url), 12_000) }.getOrNull()?.let { return it }
-        }
-        return null
+    /**
+     * Race every mirror for one image; a 403 or slow line must not hold up the others.
+     * Icons come from raw.githubusercontent.com, whose reachability is unrelated to the API hosts
+     * that populate Github's dnsDead set. Do not filter by usable() here: a line that failed an API
+     * lookup may still serve images, and filtering left every card without an icon after the
+     * version check marked lines dead.
+     */
+    private suspend fun fetchImage(url: String): ByteArray? = withContext(Dispatchers.IO) {
+        Mirrors.order(mirrorChoice, lastGoodMirror).map { mirror ->
+            async { runCatching { Github.bytes(mirror.wrap(url), 12_000) }.getOrNull() }
+        }.awaitAll().firstOrNull { bytes -> bytes != null && bytes.isNotEmpty() }
     }
 
     suspend fun loadThumbs() = withContext(Dispatchers.IO) {
-        val loaded = mutableMapOf<String, ImageBitmap>()
-        for (d in OnlineDesktops.all) {
-            val bytes = fetchImage(d.thumbUrl) ?: continue
-            val bitmap = decodeThumb(bytes) ?: continue
-            loaded[d.id] = bitmap
-        }
-        if (loaded.isNotEmpty()) withContext(Dispatchers.Main) { thumbnails = thumbnails + loaded }
+        val pairs = OnlineDesktops.all.map { d ->
+            async {
+                val bytes = fetchImage(d.thumbUrl) ?: return@async null
+                val bitmap = decodeThumb(bytes) ?: return@async null
+                d.id to bitmap
+            }
+        }.awaitAll().filterNotNull()
+        if (pairs.isNotEmpty()) withContext(Dispatchers.Main) { thumbnails = thumbnails + pairs.toMap() }
     }
 
     private fun decodeThumb(bytes: ByteArray, square: Boolean = false): ImageBitmap? = runCatching {
@@ -829,37 +852,41 @@ class ToolState(private val app: Context) {
             val text = withContext(Dispatchers.IO) { Github.searchRepositories(q, mirrorChoice, lastGoodMirror) }
             rememberMirror()
             val repos = GithubSearch.repos(text)
+            // Each repository's release + history lookup is independent; run them together so
+            // the whole result page arrives in the time of the slowest single repo, not the sum.
             val hits = withContext(Dispatchers.IO) {
                 repos.take(6).map { repo ->
-                    val release = runCatching {
-                        Github.latestAny(repo.repo, repo.name, mirrorChoice, lastGoodMirror)
-                    }.getOrNull()
-                    var asset = release?.assets?.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
-                    var tag = release?.tag.orEmpty()
-                    var fromHistory = false
-                    // The newest tag often ships only source archives. Look through recent releases
-                    // so a project with any APK still gets a working one-tap install button.
-                    if (asset == null) {
-                        val found = runCatching {
-                            Github.findApkInHistory(repo.repo, mirrorChoice, lastGoodMirror)
+                    async {
+                        val release = runCatching {
+                            Github.latestAny(repo.repo, repo.name, mirrorChoice, lastGoodMirror)
                         }.getOrNull()
-                        if (found != null) {
-                            tag = found.first
-                            asset = found.second
-                            fromHistory = true
+                        var asset = release?.assets?.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
+                        var tag = release?.tag.orEmpty()
+                        var fromHistory = false
+                        // The newest tag often ships only source archives. Look through recent releases
+                        // so a project with any APK still gets a working one-tap install button.
+                        if (asset == null) {
+                            val found = runCatching {
+                                Github.findApkInHistory(repo.repo, mirrorChoice, lastGoodMirror)
+                            }.getOrNull()
+                            if (found != null) {
+                                tag = found.first
+                                asset = found.second
+                                fromHistory = true
+                            }
                         }
+                        GithubAppHit(
+                            repo = repo.repo,
+                            name = repo.name,
+                            desc = repo.desc,
+                            url = repo.url,
+                            stars = repo.stars,
+                            tag = tag,
+                            asset = asset,
+                            fromHistory = fromHistory,
+                        )
                     }
-                    GithubAppHit(
-                        repo = repo.repo,
-                        name = repo.name,
-                        desc = repo.desc,
-                        url = repo.url,
-                        stars = repo.stars,
-                        tag = tag,
-                        asset = asset,
-                        fromHistory = fromHistory,
-                    )
-                }
+                }.awaitAll()
             }
             appSearchResults = hits
             val message = if (hits.isEmpty()) "没有找到相关电视应用" else "找到 ${hits.size} 个仓库，${hits.count { it.asset != null }} 个带 APK"

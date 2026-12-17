@@ -32,6 +32,9 @@ internal object AdbSync {
     // 900 raw bytes -> 3600 chars of \xHH or \ooo; the 0-prefixed octal form needs 5 chars/byte.
     private val printfChunk = 900
     private val printfChunk0 = 700
+    // Base64 is the compact fallback (~1.33 chars/byte), so a larger chunk means far fewer
+    // shell round-trips: 2600 raw -> ~3468 chars + wrapper + marker < 4072 bytes maxdata.
+    private val base64Chunk = 2600
 
     private fun hex(n: Int): Char = "0123456789abcdef"[n and 0xF]
     private fun oct(n: Int): Char = ('0'.code + (n and 7)).toChar()
@@ -39,21 +42,21 @@ internal object AdbSync {
     private val decoders = listOf(
         Decoder(
             name = "base64",
-            chunk = 2 * 1024,
+            chunk = base64Chunk,
             probe = "printf '%s' 'TFhPSw==' | base64 -d 2>/dev/null",
             write = { p, r, f -> "printf '%s' '$p' | base64 -d $r '$f' 2>&1" },
             encode = { Base64.encodeToString(it, Base64.NO_WRAP) },
         ),
         Decoder(
             name = "busybox base64",
-            chunk = 2 * 1024,
+            chunk = base64Chunk,
             probe = "printf '%s' 'TFhPSw==' | busybox base64 -d 2>/dev/null",
             write = { p, r, f -> "printf '%s' '$p' | busybox base64 -d $r '$f' 2>&1" },
             encode = { Base64.encodeToString(it, Base64.NO_WRAP) },
         ),
         Decoder(
             name = "toybox base64",
-            chunk = 2 * 1024,
+            chunk = base64Chunk,
             probe = "printf '%s' 'TFhPSw==' | toybox base64 -d 2>/dev/null",
             write = { p, r, f -> "printf '%s' '$p' | toybox base64 -d $r '$f' 2>&1" },
             encode = { Base64.encodeToString(it, Base64.NO_WRAP) },

@@ -43,6 +43,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -504,6 +505,102 @@ fun ToastHost(text: String?, onDone: () -> Unit) {
                 Spacer(Modifier.width(8.dp))
                 Label(text.orEmpty(), size = 11.sp, color = Ink.text, maxLines = 2, lineHeight = 15.sp)
             }
+        }
+    }
+}
+
+/** Appearance settings: follow the OS or pin scheme A (bright) / B (dark). */
+@Composable
+fun ThemeSheet(onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val current by ThemeSettings.mode
+    Sheet(onDismiss) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 20.dp)) {
+            SheetHeader("外观设置", "选择主题模式，切换后即时生效并自动记忆", onDismiss)
+            Spacer(Modifier.height(6.dp))
+
+            ThemeOption(
+                selected = current == ThemeMode.SYSTEM,
+                glyph = Glyph.Refresh,
+                tint = Ink.amber,
+                title = "跟随系统",
+                desc = "随系统深浅模式自动切换（默认）",
+            ) { ThemeSettings.set(context, ThemeMode.SYSTEM) }
+            Spacer(Modifier.height(10.dp))
+            ThemeOption(
+                selected = current == ThemeMode.LIGHT,
+                glyph = Glyph.Spark,
+                tint = Ink.amberSoft,
+                title = "方案 A · 焕新版",
+                desc = "明亮卡片 · 暖橙主色",
+            ) { ThemeSettings.set(context, ThemeMode.LIGHT) }
+            Spacer(Modifier.height(10.dp))
+            ThemeOption(
+                selected = current == ThemeMode.DARK,
+                glyph = Glyph.Theme,
+                tint = Ink.violet,
+                title = "方案 B · 沉浸版",
+                desc = "深色玻璃 · 沉浸质感",
+            ) { ThemeSettings.set(context, ThemeMode.DARK) }
+
+            Spacer(Modifier.height(18.dp))
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .background(Ink.bgSoft, RoundedCornerShape(14.dp))
+                    .padding(14.dp),
+            ) {
+                Label(
+                    "A / B 共用同一套功能与布局，仅配色不同。切换时连接、任务、日志等状态完整保留。",
+                    size = 11.sp,
+                    color = Ink.dim,
+                    lineHeight = 17.sp,
+                )
+            }
+            Spacer(Modifier.height(24.dp))
+        }
+    }
+}
+
+@Composable
+private fun ThemeOption(
+    selected: Boolean,
+    glyph: Glyph,
+    tint: Color,
+    title: String,
+    desc: String,
+    onClick: () -> Unit,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .background(if (selected) tint.copy(alpha = 0.08f) else Ink.cardHigh, RoundedCornerShape(16.dp))
+            .border(1.dp, if (selected) tint else Ink.line, RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick)
+            .padding(14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier
+                .size(38.dp)
+                .background(tint.copy(alpha = 0.14f), RoundedCornerShape(12.dp)),
+            contentAlignment = Alignment.Center,
+        ) { GlyphIcon(glyph, tint, 20.dp) }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Label(title, size = 14.sp, weight = FontWeight.SemiBold, color = if (selected) tint else Ink.text)
+            Spacer(Modifier.height(3.dp))
+            Label(desc, size = 11.sp, color = Ink.faint)
+        }
+        Spacer(Modifier.width(8.dp))
+        Box(
+            Modifier
+                .size(20.dp)
+                .background(if (selected) tint else Color.Transparent, CircleShape)
+                .border(1.5.dp, if (selected) tint else Ink.faint, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (selected) Box(Modifier.size(8.dp).background(Ink.card, CircleShape))
         }
     }
 }

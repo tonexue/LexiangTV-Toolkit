@@ -1,5 +1,7 @@
 package com.lexiang.tv.tool.ui
 
+import android.content.Context
+import android.content.res.Configuration
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -25,7 +27,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -46,22 +50,121 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-/** Light palette: soft white surfaces, warm orange for what to press, green for what worked. */
+/** How the theme is chosen: follow the OS, or pin scheme A (bright) / B (dark). */
+enum class ThemeMode { SYSTEM, LIGHT, DARK }
+
+/** A complete color set. Every screen reads colors through [Ink], which resolves against the active palette. */
+internal data class Palette(
+    val bg: Color,
+    val bgSoft: Color,
+    val card: Color,
+    val cardHigh: Color,
+    val line: Color,
+    val text: Color,
+    val dim: Color,
+    val faint: Color,
+    val amber: Color,
+    val amberSoft: Color,
+    val mint: Color,
+    val blue: Color,
+    val red: Color,
+    val violet: Color,
+)
+
+/** Scheme A - soft white surfaces, warm orange for what to press, green for what worked. */
+private val LightPalette = Palette(
+    bg = Color(0xFFF5F6F8),
+    bgSoft = Color(0xFFEEF1F5),
+    card = Color(0xFFFFFFFF),
+    cardHigh = Color(0xFFFBFBFD),
+    line = Color(0xFFE4E8EF),
+    text = Color(0xFF1D2433),
+    dim = Color(0xFF596478),
+    faint = Color(0xFF909AA9),
+    amber = Color(0xFFF2701D),
+    amberSoft = Color(0xFFD26316),
+    mint = Color(0xFF12996A),
+    blue = Color(0xFF2D6BE0),
+    red = Color(0xFFDC4A4A),
+    violet = Color(0xFF7555D8),
+)
+
+/** Scheme B - dark glass surfaces, same warm orange accent, brighter semantic colors. */
+private val DarkPalette = Palette(
+    bg = Color(0xFF0F1419),
+    bgSoft = Color(0xFF191E2B),
+    card = Color(0xFF202434),
+    cardHigh = Color(0xFF272C3D),
+    line = Color(0xFF33384A),
+    text = Color(0xFFF3F4F7),
+    dim = Color(0xFFC2C7D6),
+    faint = Color(0xFF8B90A0),
+    amber = Color(0xFFFF8A3D),
+    amberSoft = Color(0xFFFFA96B),
+    mint = Color(0xFF4ADE9E),
+    blue = Color(0xFF7FA8FF),
+    red = Color(0xFFF08A8A),
+    violet = Color(0xFFA78BFA),
+)
+
+/** Theme state and persistence. Both states are snapshot-backed so every [Ink] read recomposes on change. */
+object ThemeSettings {
+    private const val PREFS = "theme"
+    private const val KEY_MODE = "mode"
+
+    private val modeState = mutableStateOf(ThemeMode.SYSTEM)
+    val mode: State<ThemeMode> get() = modeState
+
+    private val systemDarkState = mutableStateOf(false)
+
+    /** True when the palette currently on screen is the dark scheme. */
+    val isDark: Boolean get() = resolved() === DarkPalette
+
+    /** Load the persisted choice at app start, before the first composition. */
+    fun load(context: Context) {
+        val saved = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_MODE, ThemeMode.SYSTEM.name)
+        modeState.value = runCatching { ThemeMode.valueOf(saved ?: ThemeMode.SYSTEM.name) }
+            .getOrDefault(ThemeMode.SYSTEM)
+        val night = context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
+            Configuration.UI_MODE_NIGHT_YES
+        systemDarkState.value = night
+    }
+
+    fun set(context: Context, mode: ThemeMode) {
+        modeState.value = mode
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(KEY_MODE, mode.name).apply()
+    }
+
+    /** Keep the OS night-mode state current; called from composition as a side effect. */
+    fun setSystemDark(dark: Boolean) {
+        if (systemDarkState.value != dark) systemDarkState.value = dark
+    }
+
+    internal fun resolved(): Palette = when (modeState.value) {
+        ThemeMode.SYSTEM -> if (systemDarkState.value) DarkPalette else LightPalette
+        ThemeMode.LIGHT -> LightPalette
+        ThemeMode.DARK -> DarkPalette
+    }
+}
+
+/** Color tokens. Properties resolve against the active palette so a switch repaints the whole app. */
 object Ink {
-    val bg = Color(0xFFF5F6F8)
-    val bgSoft = Color(0xFFEEF1F5)
-    val card = Color(0xFFFFFFFF)
-    val cardHigh = Color(0xFFFBFBFD)
-    val line = Color(0xFFE4E8EF)
-    val text = Color(0xFF1D2433)
-    val dim = Color(0xFF596478)
-    val faint = Color(0xFF909AA9)
-    val amber = Color(0xFFF2701D)
-    val amberSoft = Color(0xFFD26316)
-    val mint = Color(0xFF12996A)
-    val blue = Color(0xFF2D6BE0)
-    val red = Color(0xFFDC4A4A)
-    val violet = Color(0xFF7555D8)
+    val bg: Color get() = ThemeSettings.resolved().bg
+    val bgSoft: Color get() = ThemeSettings.resolved().bgSoft
+    val card: Color get() = ThemeSettings.resolved().card
+    val cardHigh: Color get() = ThemeSettings.resolved().cardHigh
+    val line: Color get() = ThemeSettings.resolved().line
+    val text: Color get() = ThemeSettings.resolved().text
+    val dim: Color get() = ThemeSettings.resolved().dim
+    val faint: Color get() = ThemeSettings.resolved().faint
+    val amber: Color get() = ThemeSettings.resolved().amber
+    val amberSoft: Color get() = ThemeSettings.resolved().amberSoft
+    val mint: Color get() = ThemeSettings.resolved().mint
+    val blue: Color get() = ThemeSettings.resolved().blue
+    val red: Color get() = ThemeSettings.resolved().red
+    val violet: Color get() = ThemeSettings.resolved().violet
 }
 
 val CardShape = RoundedCornerShape(22.dp)
@@ -298,7 +401,7 @@ fun GlyphBadge(
 enum class Glyph {
     Tv, Trash, Picture, Box, Grid, Remote, Bolt, Check, ArrowRight, ChevronLeft, ChevronRight,
     Up, Down, Refresh, Close, Search, Lock, Warning, Wifi, Power, Plus, Minus, Mute, Home, Back, Play, Link, Spark,
-    Copy, Download, Shield, Git,
+    Copy, Download, Shield, Git, Theme, Person, Heart, Monitor,
 }
 
 private fun DrawScope.drawGlyph(glyph: Glyph, color: Color, u: Float, sw: Float) {
@@ -535,6 +638,28 @@ private fun DrawScope.drawGlyph(glyph: Glyph, color: Color, u: Float, sw: Float)
             drawCircle(color, 2.2f * u, Offset(19f * u, 10f * u), style = Stroke(stroke))
             line(5f, 7.2f, 5f, 16.8f)
             line(7f, 5.6f, 16.8f, 9f)
+        }
+        Glyph.Theme -> {
+            drawCircle(color, 9f * u, Offset(12f * u, 12f * u), style = Stroke(stroke))
+            drawArc(color, -90f, 180f, true, Offset(3f * u, 3f * u), Size(18f * u, 18f * u))
+        }
+        Glyph.Person -> {
+            drawCircle(color, 3.6f * u, Offset(12f * u, 8f * u), style = Stroke(stroke))
+            drawArc(color, 190f, 160f, false, Offset(4f * u, 12f * u), Size(16f * u, 15f * u), style = Stroke(stroke, cap = StrokeCap.Round))
+        }
+        Glyph.Heart -> {
+            val p = Path().apply {
+                moveTo(12f * u, 20f * u)
+                cubicTo(2f * u, 13f * u, 4f * u, 5f * u, 12f * u, 9.5f * u)
+                cubicTo(20f * u, 5f * u, 22f * u, 13f * u, 12f * u, 20f * u)
+                close()
+            }
+            drawPath(p, color, style = Stroke(stroke, cap = StrokeCap.Round))
+        }
+        Glyph.Monitor -> {
+            rr(2.5f, 4f, 19f, 13f, 2.2f)
+            line(12f, 17f, 12f, 20.5f)
+            line(7.5f, 20.5f, 16.5f, 20.5f)
         }
     }
 }

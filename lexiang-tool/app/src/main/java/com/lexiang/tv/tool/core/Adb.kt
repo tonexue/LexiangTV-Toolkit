@@ -209,10 +209,14 @@ class AdbClient(
     fun push(local: File, remote: String, onProgress: (sent: Long, total: Long) -> Unit = { _, _ -> }, timeoutMs: Long = 600_000) {
         if (connection == null) throw AdbException("还没有连接电视")
         val total = local.length()
+        // The old hard 90-second cap threw every large APK onto the base64 shell fallback, which
+        // is many times slower than sync. Budget by size instead: 40 KB/s minimum throughput with
+        // a 3-minute floor, so a healthy transfer finishes and a truly stalled one still falls back.
+        val syncBudget = minOf(timeoutMs, maxOf(180_000L, total / 40L))
         val synced = try {
             val future = ops.submit(Callable { syncPush(local, remote, total, onProgress) })
             try {
-                future.get(minOf(timeoutMs, 90_000), TimeUnit.MILLISECONDS)
+                future.get(syncBudget, TimeUnit.MILLISECONDS)
             } catch (e: TimeoutException) {
                 future.cancel(true)
                 false
@@ -246,7 +250,9 @@ class AdbClient(
             writePacket(stream, packet("SEND", "$remote,33188\u0000".toByteArray(Charsets.UTF_8)))
             // Some firmwares never deliver the sync-layer OKAY into adblib's read queue; waiting
             // for it deadlocks. Skip the per-packet ACK read and verify the landed size instead.
-            val buffer = ByteArray(3500) // 3500 + 8 (sync header) + 24 (ADB header) < 4096
+            // 4000 + 8 (sync header) + 24 (ADB header) = 4032, just under the 4096 maxdata.
+            // Fewer, larger packets cut the per-packet reflection/flush overhead substantially.
+            val buffer = ByteArray(4000)
             var sent = 0L
             local.inputStream().use { input ->
                 while (true) {

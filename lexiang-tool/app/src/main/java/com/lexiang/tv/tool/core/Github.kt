@@ -6,6 +6,11 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.Collections
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Finds the newest release of a desktop project and fetches its APK.
@@ -22,49 +27,114 @@ object Github {
     private const val UA = "Mozilla/5.0 (Linux; Android 12; TV) LexiangTV/1.0"
     private const val BUDGET_MS = 30_000L
 
+    /**
+     * A download is a race now: every usable line starts at once and the first one that lands a
+     * verified APK wins. Slow mirrors can no longer make the user wait minutes — they simply lose
+     * the race. This budget only bounds the losers; a winner returns immediately.
+     */
+    private const val RACE_BUDGET_MS = 45_000L
+    private const val RACE_POLL_MS = 20L
+
     /** How many recent releases are searched for an APK when the newest one has none. */
     const val HISTORY_LIMIT = 8
 
     /** The mirror that last produced bytes; the caller remembers it for the next visit. */
+    @Volatile
     var lastGood: String? = null
         private set
 
     /** Mirrors that refused a connection in this process, keyed by route + mirror. */
-    private val dead = mutableSetOf<String>()
+    private val dead: MutableSet<String> = Collections.synchronizedSet(mutableSetOf<String>())
+
+    /** Mirrors whose host cannot be resolved right now; leave them out of later races. */
+    private val dnsDead: MutableSet<String> = Collections.synchronizedSet(mutableSetOf<String>())
+
+    /** A dead domain is reported in English by Android; recognise both forms of that error. */
+    private fun isDnsFailure(e: Throwable?): Boolean {
+        val message = e?.message.orEmpty()
+        return e is java.net.UnknownHostException ||
+            message.contains("Unable to resolve host", ignoreCase = true) ||
+            message.contains("No address associated", ignoreCase = true)
+    }
+
+    /** All lines except the ones already known to be unreachable in this process. */
+    fun usable(picked: String?, lastGoodId: String?): List<Mirror> =
+        Mirrors.order(picked, lastGoodId).filter { it.id !in dnsDead }
 
     /** The owner changed the line and expects a fresh try, including ones written off earlier. */
     fun resetDead() {
         dead.clear()
+        dnsDead.clear()
+    }
+
+    /**
+     * Runs every [tasks] line in parallel and returns the first non-null result. One slow or
+     * throttled mirror can no longer hold up the whole lookup; whichever answers first wins.
+     */
+    private fun <T> firstOf(tasks: List<Pair<String, () -> T?>>, budgetMs: Long): T? {
+        if (tasks.isEmpty()) return null
+        val result = AtomicReference<T?>(null)
+        val latch = java.util.concurrent.CountDownLatch(1)
+        val done = java.util.concurrent.CountDownLatch(tasks.size)
+        for ((name, task) in tasks) {
+            Thread({
+                try {
+                    val value = try {
+                        task()
+                    } catch (e: Throwable) {
+                        null
+                    }
+                    if (value != null && result.compareAndSet(null, value)) latch.countDown()
+                } finally {
+                    done.countDown()
+                }
+            }, "lx-probe-$name").apply { isDaemon = true }.start()
+        }
+        latch.await(budgetMs, TimeUnit.MILLISECONDS)
+        // Every line failed or is still slow; give the stragglers a short grace period so a
+        // response that was in flight still counts instead of throwing a false failure.
+        if (result.get() == null) {
+            val tail = System.currentTimeMillis() + Math.min(budgetMs, 8_000L)
+            while (result.get() == null && done.count > 0 && System.currentTimeMillis() < tail) {
+                Thread.sleep(RACE_POLL_MS * 5)
+            }
+        }
+        return result.get()
     }
 
     fun latest(spec: DesktopSpec, picked: String?, lastGoodId: String?): DesktopRelease {
-        val deadline = System.currentTimeMillis() + BUDGET_MS
-        val order = Mirrors.order(picked, lastGoodId)
-        var last: Exception? = null
+        val order = usable(picked, lastGoodId)
 
-        // The API answers with sizes and exact asset names, and fails fast when it fails.
-        for (mirror in order.filter { "api:${it.id}" !in dead }) {
-            if (System.currentTimeMillis() > deadline) break
-            val attempt = runCatching { fromApi(spec, mirror) }
-            attempt.getOrNull()?.let { return it }
-            val error = attempt.exceptionOrNull()
-            markDead("api", mirror, error)
-            last = error as? Exception ?: last
-        }
+        // The API answers with sizes and exact asset names. Race all lines at once and take the
+        // first that answers; a 403 or a dead mirror simply loses instead of costing 10 seconds.
+        val api = firstOf(order.filter { "api:${it.id}" !in dead }.map { mirror ->
+            mirror.id to {
+                try {
+                    fromApi(spec, mirror)
+                } catch (e: Throwable) {
+                    markDead("api", mirror, e)
+                    throw e
+                }
+            }
+        }, BUDGET_MS)
+        if (api != null) return api
 
-        // Then the plain release page. Tried on the real github.com first: the public accelerators
-        // only forward release files, and answer an HTML request with nothing usable.
+        // Then the plain release page. The public accelerators only forward files, so the real
+        // github.com is tried first among the page routes.
         val pages = order.filter { "page:${it.id}" !in dead }
             .sortedBy { if (it.id == Mirrors.direct.id) 0 else 1 }
-        for (mirror in pages) {
-            if (System.currentTimeMillis() > deadline) break
-            val attempt = runCatching { fromPage(spec, mirror) }
-            attempt.getOrNull()?.let { return it }
-            val error = attempt.exceptionOrNull()
-            markDead("page", mirror, error)
-            last = error as? Exception ?: last
-        }
-        throw AdbException("读不到 ${spec.label} 的版本信息（${last?.message ?: "网络不可用"}）")
+        val page = firstOf(pages.map { mirror ->
+            mirror.id to {
+                try {
+                    fromPage(spec, mirror)
+                } catch (e: Throwable) {
+                    markDead("page", mirror, e)
+                    throw e
+                }
+            }
+        }, BUDGET_MS)
+        if (page != null) return page
+        throw AdbException("读不到 ${spec.label} 的版本信息（网络不可用或被限流）")
     }
 
     /**
@@ -77,21 +147,17 @@ object Github {
         picked: String?,
         lastGoodId: String?,
         limit: Int = HISTORY_LIMIT,
-    ): Pair<String, ReleaseAsset>? {
-        for (mirror in Mirrors.order(picked, lastGoodId)) {
-            val text = runCatching { getText(mirror.wrap("https://api.github.com/repos/$repo/releases?per_page=$limit"), 12_000) }
-                .getOrNull() ?: continue
-            val parsed = runCatching { parseReleaseList(text, repo) }.getOrNull() ?: continue
+    ): Pair<String, ReleaseAsset>? = firstOf(usable(picked, lastGoodId).map { mirror ->
+        mirror.id to {
+            val text = getText(mirror.wrap("https://api.github.com/repos/$repo/releases?per_page=$limit"), 12_000)
+            val parsed = parseReleaseList(text, repo)
             val found = parsed.firstNotNullOfOrNull { (tag, assets) ->
                 assets.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }?.let { tag to it }
             }
-            if (found != null) {
-                lastGood = mirror.id
-                return found
-            }
+            if (found != null) lastGood = mirror.id
+            found
         }
-        return null
-    }
+    }, BUDGET_MS)
 
     /** Parses `GET /releases` into (tag, apk-free asset list) pairs, newest first. */
     private fun parseReleaseList(text: String, repo: String): List<Pair<String, List<ReleaseAsset>>> {
@@ -124,6 +190,7 @@ object Github {
 
     /** Only connection-level failures are worth remembering; an HTTP 403 says the host is alive. */
     private fun markDead(route: String, mirror: Mirror, error: Throwable?) {
+        if (isDnsFailure(error)) dnsDead += mirror.id
         when (error) {
             is java.net.SocketTimeoutException,
             is java.net.ConnectException,
@@ -216,8 +283,13 @@ object Github {
 
     // ---- the bytes ----
 
+    /** A losing line is asked to stop as soon as another one has already delivered the APK. */
+    private class LineLost : IOException("另一条线路已完成下载")
+
     /**
-     * Downloads [asset] into [dest], trying the direct address and then every mirror. Returns the
+     * Downloads [asset] into [dest] by racing every usable line at the same time. The first one
+     * that lands a verified APK wins and the rest are stopped; a slow mirror therefore costs
+     * nothing but a few idle bytes instead of holding the user for the whole transfer. Returns the
      * mirror that worked so the UI can say which line is alive.
      */
     fun download(
@@ -228,32 +300,98 @@ object Github {
         onProgress: (Long, Long) -> Unit,
     ): Mirror {
         val candidates = linkedMapOf<String, Mirror>()
-        for (mirror in Mirrors.order(picked, lastGoodId)) {
-            candidates[mirror.asset(asset.url)] = mirror
+        for (mirror in usable(picked, lastGoodId)) {
+            val url = mirror.asset(asset.url)
+            if (url !in candidates) candidates[url] = mirror
         }
-        var last: Exception? = null
-        for ((url, mirror) in candidates) {
-            // A public accelerator often resets a transfer midway ("Software caused connection
-            // abort" on Windows). That is transient: retry the same line before writing it off.
-            repeat(3) { attempt ->
-                if (attempt > 0) Thread.sleep(500L * attempt)
-                try {
-                    streamToFile(url, dest, onProgress)
-                    verify(dest, asset)
-                    lastGood = mirror.id
-                    return mirror
-                } catch (e: Exception) {
-                    last = e
-                    runCatching { dest.delete() }
+        if (candidates.isEmpty()) throw AdbException("下载失败：没有可用线路")
+
+        val stop = AtomicBoolean(false)
+        val claimed = AtomicBoolean(false)
+        val winner = AtomicReference<Mirror?>(null)
+        val errors = Collections.synchronizedList(mutableListOf<Pair<String, Throwable>>())
+        val highest = AtomicLong(0L)
+        val winLatch = java.util.concurrent.CountDownLatch(1)
+        val finishLatch = java.util.concurrent.CountDownLatch(candidates.size)
+
+        // Progress must never run backwards when several lines report at different rates.
+        fun report(sent: Long, total: Long) {
+            while (true) {
+                val seen = highest.get()
+                if (sent <= seen) return
+                if (highest.compareAndSet(seen, sent)) {
+                    onProgress(sent, if (total > 0) total else sent)
+                    return
                 }
             }
         }
-        val reason = when {
-            last?.message?.contains("abort", ignoreCase = true) == true -> "线路中途断开，请重试或换条线路"
-            last?.message?.contains("timeout", ignoreCase = true) == true -> "线路超时，请换条线路"
-            else -> last?.message ?: "所有线路都不通，请换个网络或稍后再试"
+
+        candidates.entries.forEachIndexed { index, (url, mirror) ->
+            val part = File(dest.parentFile, "${dest.name}.part$index")
+            Thread({
+                try {
+                    streamToFile(url, part, { stop.get() }) { sent, total -> report(sent, total) }
+                    verify(part, asset)
+                    if (claimed.compareAndSet(false, true)) {
+                        // Promote this line's file to the real destination, then let everyone go.
+                        if (!part.renameTo(dest)) part.copyTo(dest, overwrite = true)
+                        winner.set(mirror)
+                        lastGood = mirror.id
+                        winLatch.countDown()
+                        stop.set(true)
+                    }
+                } catch (e: LineLost) {
+                    // Another line won; nothing to report.
+                } catch (e: Throwable) {
+                    errors += mirror.id to e
+                    if (isDnsFailure(e)) dnsDead += mirror.id
+                } finally {
+                    runCatching { part.delete() }
+                    finishLatch.countDown()
+                }
+            }, "lx-download-$index").apply { isDaemon = true }.start()
         }
-        throw AdbException("下载失败：$reason")
+
+        val fast = winLatch.await(RACE_BUDGET_MS, TimeUnit.MILLISECONDS)
+        if (!fast) {
+            // Keep waiting a while for a slow-but-working network instead of failing outright;
+            // this only runs when nobody has won the first, generous race window.
+            val deadline = System.currentTimeMillis() + 255_000L
+            while (winner.get() == null && finishLatch.count > 0 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(RACE_POLL_MS * 5)
+            }
+        }
+        stop.set(true)
+        finishLatch.await(2_000, TimeUnit.MILLISECONDS)
+
+        val won = winner.get()
+        if (won != null) {
+            onProgress(dest.length(), dest.length())
+            return won
+        }
+        throw AdbException("下载失败：${explain(errors)}")
+    }
+
+    /**
+     * Turns a pile of low-level network errors into one actionable line. A DNS failure arrives
+     * almost instantly and used to win the "first error" slot, so the owner was shown a raw
+     * Android "Unable to resolve host …" message from a dead mirror even when other lines were
+     * still downloading. Prefer a concrete HTTP error, and never leak the English exception.
+     */
+    private fun explain(errors: List<Pair<String, Throwable>>): String {
+        if (errors.isEmpty()) return "所有线路都不通，请换个网络或稍后再试"
+        val error = errors.firstOrNull { !isDnsFailure(it.second) }?.second ?: errors.first().second
+        val message = error.message.orEmpty()
+        return when {
+            message.contains("403", ignoreCase = true) -> "线路被限流，请稍后再试或换条线路"
+            message.contains("404", ignoreCase = true) -> "安装包已被移除，请换一个版本"
+            error is java.net.SocketTimeoutException ||
+                message.contains("timeout", ignoreCase = true) -> "线路超时，请换条线路"
+            message.contains("abort", ignoreCase = true) -> "线路中途断开，请重试"
+            isDnsFailure(error) -> "当前网络解析不了加速线路，请切换网络或选 GitHub 直连"
+            message.contains("SSL", ignoreCase = true) -> "线路证书异常，请换条线路"
+            else -> "所有线路都下载失败，请换个网络或稍后再试"
+        }
     }
 
     /** A truncated or HTML-error page would otherwise reach `pm install` and fail there. */
@@ -273,14 +411,20 @@ object Github {
         }
     }
 
-    private fun streamToFile(url: String, dest: File, onProgress: (Long, Long) -> Unit) {
+    private fun streamToFile(
+        url: String,
+        dest: File,
+        shouldStop: () -> Boolean,
+        onProgress: (Long, Long) -> Unit,
+    ) {
         val connection = open(url, 12_000, 45_000)
         val total = connection.contentLengthLong
         var written = 0L
         connection.inputStream.use { input ->
             dest.outputStream().use { output ->
-                val buffer = ByteArray(64 * 1024)
-                while (true) {
+                // A 256 KB buffer halves the number of writes/reads on slow lines.
+                val buffer = ByteArray(256 * 1024)
+                while (!shouldStop()) {
                     val n = input.read(buffer)
                     if (n <= 0) break
                     output.write(buffer, 0, n)
@@ -289,6 +433,7 @@ object Github {
                 }
             }
         }
+        if (shouldStop()) throw LineLost()
     }
 
     private fun getText(url: String, timeoutMs: Int): String = getTextAndUrl(url, timeoutMs).second
@@ -311,17 +456,16 @@ object Github {
         val term = query.trim() + " android tv"
         val url = "https://api.github.com/search/repositories?q=" +
             URLEncoder.encode(term, "UTF-8") + "&sort=stars&per_page=8"
-        var last: Exception? = null
-        for (mirror in Mirrors.order(picked, lastGoodId)) {
-            if ("api:${mirror.id}" in dead) continue
-            val attempt = runCatching { getText(mirror.wrap(url), 15_000) }
-            attempt.getOrNull()?.let {
-                lastGood = mirror.id
-                return it
-            }
-            last = attempt.exceptionOrNull() as? Exception ?: last
-        }
-        throw AdbException("搜索失败：${last?.message ?: "所有线路都不通"}")
+        val text = firstOf(usable(picked, lastGoodId)
+            .filter { "api:${it.id}" !in dead }
+            .map { mirror ->
+                mirror.id to {
+                    val value = getText(mirror.wrap(url), 15_000)
+                    lastGood = mirror.id
+                    value
+                }
+            }, BUDGET_MS)
+        return text ?: throw AdbException("搜索失败：所有线路都不通或被限流")
     }
 
     /** Bytes from a raw URL (used for desktop thumbnails), through a mirror. */

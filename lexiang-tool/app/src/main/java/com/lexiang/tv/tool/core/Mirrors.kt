@@ -37,7 +37,9 @@ object Mirrors {
      */
     val all = listOf(
         Mirror("ghproxy", "gh-proxy", "https://gh-proxy.com/"),
-        Mirror("ghfast", "ghfast", "https://ghfast.top/"),
+        Mirror("imciel", "imciel", "https://ghproxy.imciel.com/"),
+        Mirror("fastgit", "fastgit", "https://fastgit.cc/"),
+        Mirror("xsadwsd", "xsadwsd", "https://xsadwsd.kdns.fr/"),
         Mirror("moeyy", "moeyy", "https://github.moeyy.xyz/"),
         Mirror("gitmirror", "gitmirror", "https://hub.gitmirror.com/"),
         direct,
