@@ -91,7 +91,7 @@ fun HomeScreen(
             Column(Modifier.weight(1f)) {
                 Label("乐享电视管家", size = 20.sp, weight = FontWeight.Bold)
                 Spacer(Modifier.height(3.dp))
-                Label("清理 · 管理 · 换桌面", size = 11.sp, color = Ink.faint)
+                Label("桌面更换 | 电视清理 | 应用管理", size = 11.sp, color = Ink.faint)
             }
             Box(
                 Modifier

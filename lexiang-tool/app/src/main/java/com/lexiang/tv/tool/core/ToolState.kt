@@ -1,6 +1,7 @@
 package com.lexiang.tv.tool.core
 
 import com.lexiang.tv.tool.BuildConfig
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
@@ -677,12 +678,17 @@ class ToolState(private val app: Context) {
         val dest = updateFile(u.tag)
         try {
             if (!dest.isFile || dest.length() < 200_000) {
+                if (dest.isFile) dest.delete()
                 withContext(Dispatchers.IO) {
                     Github.download(u.asset, dest, mirrorChoice, lastGoodMirror) { sent, total ->
                         progress(sent, total, "下载更新")
                     }
                 }
                 rememberMirror()
+            }
+            // Never flag a truncated download as ready, otherwise "安装" opens a broken APK.
+            if (!dest.isFile || dest.length() < 200_000) {
+                throw IllegalStateException("更新包下载不完整，请重新下载")
             }
             updateReady = true
             val message = "更新包已下载，点「安装」完成升级"
@@ -698,19 +704,46 @@ class ToolState(private val app: Context) {
         }
     }
 
+    /**
+     * Opens the system installer for the downloaded update. Since API 26 this requires
+     * REQUEST_INSTALL_PACKAGES (declared in the manifest) — without it the installer silently
+     * refuses the request and the button looks dead. We also mirror the URI into clipData and
+     * fall back to ACTION_INSTALL_PACKAGE, because some vendor installers only read one of them.
+     */
     fun installUpdate() {
-        val u = update ?: return
+        val u = update ?: run { say("还没有可安装的新版本"); return }
         val file = updateFile(u.tag)
-        if (!file.isFile) {
-            say("更新包还没下载好")
+        if (!file.isFile || file.length() < 200_000) {
+            updateReady = false
+            say("更新包不完整，请重新下载")
             return
         }
-        val uri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
-        val intent = Intent(Intent.ACTION_VIEW)
-            .setDataAndType(uri, "application/vnd.android.package-archive")
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-        runCatching { app.startActivity(intent) }
-            .onFailure { say("这台手机没有可用的应用安装器") }
+        val result = runCatching {
+            val uri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
+            fun intentFor(action: String) = Intent(action)
+                .setDataAndType(uri, "application/vnd.android.package-archive")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                .putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, false)
+                .also { it.clipData = ClipData.newRawUri("update", uri) }
+
+            for (action in listOf(Intent.ACTION_VIEW, Intent.ACTION_INSTALL_PACKAGE)) {
+                val intent = intentFor(action)
+                if (intent.resolveActivity(app.packageManager) == null) continue
+                try {
+                    app.startActivity(intent)
+                    return@runCatching true
+                } catch (e: Exception) {
+                    log("安装器启动失败($action): ${e.message.orEmpty()}")
+                }
+            }
+            false
+        }
+        if (result.getOrNull() == true) {
+            say("已打开安装器，请按提示完成升级")
+        } else {
+            log("打开安装器失败: ${result.exceptionOrNull()?.message.orEmpty()}")
+            say("打不开系统安装器，请在系统设置里允许本应用「安装未知应用」后重试")
+        }
     }
 
     fun skipUpdate() {

@@ -289,7 +289,7 @@ fun RewardSheet(onDismiss: () -> Unit) {
             Spacer(Modifier.height(16.dp))
             Label("随心赞赏 心意收下了", size = 15.sp, weight = FontWeight.SemiBold, color = Ink.amber)
             Spacer(Modifier.height(6.dp))
-            Label("长按图片保存，或截图后用抖音扫一扫", size = 11.sp, color = Ink.faint)
+            Label("微信赞赏码 · 长按图片保存，或截图后用微信扫一扫", size = 11.sp, color = Ink.faint)
             Spacer(Modifier.height(24.dp))
         }
     }
