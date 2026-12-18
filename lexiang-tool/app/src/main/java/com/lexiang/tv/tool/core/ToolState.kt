@@ -1190,7 +1190,8 @@ class ToolState(private val app: Context) {
             code.endsWith("INSUFFICIENT_STORAGE") -> "电视空间不足，先用「垃圾清理」清一次再装"
             code.endsWith("USER_RESTRICTED") || code.endsWith("UNKNOWN_SOURCES") ->
                 "电视禁止了后台安装，请在电视设置里允许「未知来源」"
-            code.endsWith("VERIFICATION_FAILURE") -> "电视的安装校验拒绝了它，可换官方原包再试"
+            code.endsWith("VERIFICATION_FAILURE") ->
+                "电视厂商的安装校验拦下了后台安装（不是安装包损坏）。请在电视上点系统安装界面的「安装 / 同意」，或用「多屏互动 / 文件管理」打开安装包"
             code.contains("NO_MATCHING_ABIS") -> "这个安装包与电视芯片不匹配（电视是 ${info?.abi ?: "未知"}）"
             code.endsWith("OLDER_SDK") -> "安装包要求的系统版本比电视高，换低版本试试"
             code.endsWith("ALREADY_EXISTS") -> "电视上已经有这个应用，先卸载再装"

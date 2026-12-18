@@ -107,15 +107,23 @@ internal object AdbSync {
         ),
     )
 
-    /** First decoder that can write four known bytes and print them back. */
-    private fun pick(client: AdbClient): Decoder {
+    /**
+     * First decoder that can actually write four known bytes into the target directory and read
+     * them back. Probing stdout alone was not enough: a TV can decode to the terminal yet be
+     * unable to redirect into /data/local/tmp, and every chunk then silently goes nowhere.
+     */
+    private fun pick(client: AdbClient, probePath: String): Decoder {
         val tried = mutableListOf<String>()
         for (decoder in decoders) {
-            val answer = runCatching { client.shell(decoder.probe, 10_000) }.getOrNull().orEmpty()
+            val command = "rm -f '$probePath' 2>/dev/null; ${decoder.probe} > '$probePath' 2>/dev/null; " +
+                "cat '$probePath' 2>/dev/null"
+            val answer = runCatching { client.shell(command, 10_000) }.getOrNull().orEmpty()
             if (answer.contains("LXOK")) return decoder
-            tried += decoder.name
+            tried += "${decoder.name}(${answer.trim().take(40).ifBlank { "无输出" }})"
         }
-        throw AdbException("电视的 shell 写不了文件（已试：${tried.joinToString("、")}）")
+        throw AdbException(
+            "电视的 shell 既没有 base64/busybox/toybox，也不能重定向写文件（已试：${tried.joinToString("、").take(200)}）"
+        )
     }
 
     /** Streams a local file to [remote] using the best decoder this firmware actually has. */
@@ -126,14 +134,14 @@ internal object AdbSync {
         onProgress: (sent: Long, total: Long) -> Unit = { _, _ -> },
     ) {
         val total = local.length()
-        val decoder = pick(client)
+        val dir = remote.substringBeforeLast('/')
+        val probePath = "$dir/lx-probe-decoder"
+        client.shell("mkdir -p '$dir' 2>/dev/null; echo ok", 15_000)
+        val decoder = pick(client, probePath)
         val buffer = ByteArray(decoder.chunk)
         var sent = 0L
         var first = true
-        client.shell(
-            "rm -f '$remote' 2>/dev/null; mkdir -p '${remote.substringBeforeLast('/')}' 2>/dev/null; echo ok",
-            15_000,
-        )
+        client.shell("rm -f '$remote' '$probePath' 2>/dev/null; echo ok", 15_000)
         try {
             local.inputStream().use { input ->
                 while (true) {

@@ -26,11 +26,12 @@ data class InstallReport(
 /**
  * Pushing an APK to a television and getting it installed, on the firmwares this tool has met.
  *
- * Three things go wrong in the field: the file lands truncated (so the TV says "解析包错误"), the
- * shell user is not allowed to install silently on that model, and `pm install` sits waiting for a
- * verifier that will never finish. The pipeline below checks the size on the TV side, tries both
- * the tmp and the sdcard path, turns the verifier off first, and walks through the install commands
- * from the most capable to the plainest.
+ * Four things go wrong in the field: the file lands truncated (so the TV says "解析包错误"), the
+ * shell user is not allowed to install silently on that model, `pm install` sits waiting for a
+ * verifier that will never finish, and a vendor verifier rejects every adb-side install with
+ * INSTALL_FAILED_VERIFICATION_FAILURE. The pipeline checks the size on the TV side, tries the tmp
+ * and sdcard paths, turns the AOSP verifier off first, walks through the install commands from the
+ * most capable to the plainest, and finally hands the APK to the TV's own installer.
  */
 object Installer {
 
@@ -68,6 +69,7 @@ object Installer {
             "cmd package install -r" to "cmd package install",
         )
         var success = false
+        var verificationBlocked = false
         for ((command, label) in commands) {
             val started = System.currentTimeMillis()
             val output = try {
@@ -81,6 +83,13 @@ object Installer {
             attempts += InstallAttempt(label, output, done)
             if (done) {
                 success = true
+                break
+            }
+            // A vendor verifier (TCL/雷鸟/部分海信) rejects every adb-side install command with
+            // the same answer. Trying the remaining `pm`/`cmd` variants only adds minutes; the
+            // only working route is the TV's own installer, handled in openSystemInstaller().
+            if (output.contains("VERIFICATION_FAILURE", ignoreCase = true)) {
+                verificationBlocked = true
                 break
             }
             // A code from the package manager is the TV's final answer; another command will not
@@ -104,11 +113,12 @@ object Installer {
         }
 
         val lastOutput = attempts.lastOrNull()?.output.orEmpty()
-        val blocked = lastOutput.contains("SecurityException", ignoreCase = true) ||
+        val blocked = verificationBlocked ||
+            lastOutput.contains("SecurityException", ignoreCase = true) ||
             lastOutput.contains("INSTALL_FAILED_USER_RESTRICTED", ignoreCase = true) ||
             lastOutput.contains("permission", ignoreCase = true) ||
             lastOutput.contains("not allowed", ignoreCase = true)
-        val note = if (blocked) openSystemInstaller(client, remote) else null
+        val note = if (blocked) openSystemInstaller(client, remote, verificationBlocked) else null
         return InstallReport(false, remote, newPackages, attempts, note)
     }
 
@@ -135,19 +145,23 @@ object Installer {
         val candidates = listOf(
             "/data/local/tmp/lx-$tag.apk",
             "/sdcard/Download/lx-$tag.apk",
+            "/sdcard/lx-$tag.apk",
         )
         val notes = mutableListOf<String>()
+        var transportProblem = false
         for (remote in candidates) {
             var pushed = false
             runCatching {
                 if (remote.startsWith("/sdcard")) {
-                    client.shell("mkdir -p /sdcard/Download 2>/dev/null", 12_000)
-                } else {
-                    client.shell("rm -f '$remote' 2>/dev/null", 12_000)
+                    client.shell("mkdir -p '${remote.substringBeforeLast('/')}' 2>/dev/null", 12_000)
                 }
+                client.shell("rm -f '$remote' 2>/dev/null", 12_000)
                 client.push(local, remote, onProgress = onProgress)
                 pushed = true
-            }.onFailure { notes += "$remote：${it.message}" }
+            }.onFailure {
+                notes += "$remote：${it.message}"
+                transportProblem = true
+            }
 
             if (!pushed) continue
             val size = remoteSize(client, remote)
@@ -156,7 +170,13 @@ object Installer {
             // Wrong size: delete it so the next attempt starts clean.
             runCatching { client.shell("rm -f '$remote' 2>/dev/null", 10_000) }
         }
-        return PushOutcome(null, "安装包没传完整（${notes.joinToString("；").take(120)}），请重试")
+        val detail = notes.joinToString("；").take(260)
+        val prefix = if (transportProblem && notes.none { it.contains("只到了") }) {
+            "电视拒绝了安装包传输"
+        } else {
+            "安装包没传完整"
+        }
+        return PushOutcome(null, "$prefix（$detail）")
     }
 
     private fun remoteSize(client: AdbClient, remote: String): Long {
@@ -176,19 +196,58 @@ object Installer {
             .toSet()
 
     /**
-     * When the shell user may not install, put the system installer on screen and let the owner
-     * tap 安装 with the remote. The file is already on the TV, so nothing is downloaded again.
+     * When the shell user may not install — or a vendor verifier rejects every adb-side command —
+     * hand the APK to the TV's own installer and let the owner tap 安装 with the remote.
+     * The file is already on the TV, so nothing is downloaded again.
+     *
+     * `file://` needs a public path: the system installer cannot read /data/local/tmp on Android
+     * 7+, and some firmwares only show their confirmation dialog for files under /sdcard.
      */
-    private fun openSystemInstaller(client: AdbClient, remote: String): String? = runCatching {
-        val out = client.shell(
-            "am start -a android.intent.action.VIEW -d file://$remote " +
-                "-t application/vnd.android.package-archive -f 0x10000000 2>&1",
-            20_000,
-        )
-        if (out.contains("Error", ignoreCase = true)) {
-            "电视不允许后台安装，安装包已放在 $remote，请用电视的文件管理器打开它"
-        } else {
-            "电视不允许后台安装，已打开系统安装界面，用遥控器点「安装」即可"
+    private fun openSystemInstaller(client: AdbClient, remote: String, verification: Boolean): String {
+        // `pm install` may have died on a 300s timeout that invalidated the transport. The ADB
+        // key is persisted, so a reconnect is silent and needs no new TV authorization.
+        if (!client.connected) runCatching { client.connect(15_000) }
+        val name = remote.substringAfterLast('/')
+        val publicPath = "/sdcard/Download/$name"
+        runCatching {
+            client.shell(
+                "mkdir -p /sdcard/Download 2>/dev/null; cp '$remote' '$publicPath' 2>/dev/null; " +
+                    "chmod 0644 '$publicPath' 2>/dev/null; echo ok",
+                20_000,
+            )
         }
-    }.getOrNull()
+        val intents = listOf(
+            "am start -a android.intent.action.VIEW -d file://$publicPath " +
+                "-t application/vnd.android.package-archive -f 0x10000000 --grant-read-uri-permission",
+            "am start -a android.intent.action.INSTALL_PACKAGE -d file://$publicPath " +
+                "-t application/vnd.android.package-archive -f 0x10000000",
+            "am start -n com.android.packageinstaller/.PackageInstallerActivity " +
+                "-a android.intent.action.VIEW -d file://$publicPath " +
+                "-t application/vnd.android.package-archive -f 0x10000000",
+            "am start -a android.intent.action.VIEW -d file://$publicPath " +
+                "-t application/vnd.android.package-archive -f 0x10000000",
+            "am start -a android.intent.action.VIEW -d file://$remote " +
+                "-t application/vnd.android.package-archive -f 0x10000000",
+        )
+        var opened = false
+        for (intent in intents) {
+            val out = runCatching { client.shell("$intent 2>&1", 20_000) }.getOrNull().orEmpty()
+            if (out.contains("Error", ignoreCase = true) || out.contains("Exception", ignoreCase = true)) continue
+            opened = true
+            break
+        }
+        return if (verification) {
+            if (opened) {
+                "电视厂商的安装校验拦下了后台安装（安装包本身没问题）。已打开系统安装界面，" +
+                    "请回到电视桌面用遥控器点「安装 / 同意」；没弹出就用电视的文件管理器打开 $publicPath"
+            } else {
+                "电视厂商的安装校验拦下了后台安装（安装包本身没问题）。请用电视的「文件管理 / 多屏互动」" +
+                    "打开 $publicPath 手动安装；若确认框被视频画面盖住，先回到桌面再试"
+            }
+        } else if (opened) {
+            "电视不允许后台安装，已打开系统安装界面，用遥控器点「安装」即可（文件在 $publicPath）"
+        } else {
+            "电视不允许后台安装，安装包已放在 $publicPath，请用电视的文件管理器打开它"
+        }
+    }
 }

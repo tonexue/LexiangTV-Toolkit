@@ -2,7 +2,7 @@
 
 面向 Android TV / 电视盒子的电脑端管理工具。通过 Wi-Fi ADB 连接电视，完成应用安装卸载、桌面守护、默认桌面设置、开机直达、无障碍设置入口和系统诊断。
 
-当前版本：**1.5.0**（`lexiang-tool/app/build.gradle.kts`）。
+当前版本：**1.5.1**（`lexiang-tool/app/build.gradle.kts`）。
 
 ## 乐享电视管家 TV端 1.0（独立电视大屏应用）
 
@@ -27,7 +27,8 @@
 ## 功能
 
 - Wi-Fi ADB 连接与握手恢复，兼容老电视的 `connect() must be called first` 问题。
-- 推送并安装 APK：3500 字节分片、base64 / busybox / toybox / printf 多级回退、MD5 校验，适配 Android 4.4 等老固件。
+- 推送并安装 APK：3500 字节分片；sync 不可用时改用 `shell:` stdin 原始字节直写（只需电视有 `cat`，不依赖 base64/busybox/toybox/printf），最后才是多级解码分块兜底；逐级回读字节数校验，适配 Android 4.4 等老固件。
+- 安装校验兜底（1.5.1）：遇到厂商校验器 `INSTALL_FAILED_VERIFICATION_FAILURE` 时不再空转重试 `pm` 变体，自动把 APK 复制到 `/sdcard/Download` 并多版本调起系统安装器，提示在电视上用遥控器确认。
 - 读取电视已安装应用的真实名称和图标，支持按包名管理。
 - 桌面守护：可任选第三方桌面作为守护目标；低版本系统只重申默认桌面，不抢前台。
 - 无障碍设置入口：标准 Action → TV Settings → 小米组件 → 普通设置页多级回退。

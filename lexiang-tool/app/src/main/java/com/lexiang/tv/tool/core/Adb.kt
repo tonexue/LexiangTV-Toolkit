@@ -209,14 +209,12 @@ class AdbClient(
     fun push(local: File, remote: String, onProgress: (sent: Long, total: Long) -> Unit = { _, _ -> }, timeoutMs: Long = 600_000) {
         if (connection == null) throw AdbException("还没有连接电视")
         val total = local.length()
-        // The old hard 90-second cap threw every large APK onto the base64 shell fallback, which
-        // is many times slower than sync. Budget by size instead: 40 KB/s minimum throughput with
-        // a 3-minute floor, so a healthy transfer finishes and a truly stalled one still falls back.
-        val syncBudget = minOf(timeoutMs, maxOf(180_000L, total / 40L))
+        val budget = minOf(timeoutMs, maxOf(180_000L, total / 40L))
+        // 1) Native sync, the fastest path.
         val synced = try {
             val future = ops.submit(Callable { syncPush(local, remote, total, onProgress) })
             try {
-                future.get(syncBudget, TimeUnit.MILLISECONDS)
+                future.get(budget, TimeUnit.MILLISECONDS)
             } catch (e: TimeoutException) {
                 future.cancel(true)
                 false
@@ -227,12 +225,82 @@ class AdbClient(
             false
         }
         if (synced) return
-        // The sync attempt may have left a half-open stream; reconnect before the fallback so the
-        // shell path starts from a clean transport. A failed reconnect must stop here: pushing
-        // through a dead connection only produces adblib's raw "connect() must be called first".
-        val reconnected = runCatching { connect(15_000) }.isSuccess
-        if (!reconnected) throw AdbException("与电视的连接已断开，请重新连接后重试")
+
+        // 2) Raw bytes over the stdin of a `shell:` stream. This needs nothing but `cat` on the
+        // TV: no base64, busybox, toybox or printf escape support. Many firmwares (Android 4.x,
+        // TCL/VIDAA) have none of those, which is why the shell-chunk fallback used to report
+        // "no base64 tool" and left a truncated APK behind.
+        if (stdinPushTimed(local, remote, total, onProgress, budget)) return
+
+        // The sync attempt may have left a half-open stream; retry the stdin path on a clean
+        // transport before giving up on the binary channel altogether.
+        if (runCatching { connect(15_000) }.isSuccess && stdinPushTimed(local, remote, total, onProgress, budget)) return
+        if (!connected) throw AdbException("与电视的连接已断开，请重新连接后重试")
+
+        // 3) Last resort: shell chunks with a probed decoder, for firmware that rejects both
+        // `sync:` and `shell:` stdin but can still run short shell commands.
         AdbSync.pushViaShell(this, local, remote, onProgress)
+    }
+
+    private fun stdinPushTimed(
+        local: File,
+        remote: String,
+        total: Long,
+        onProgress: (Long, Long) -> Unit,
+        budget: Long,
+    ): Boolean {
+        val future = try {
+            ops.submit(Callable { stdinPush(local, remote, total, onProgress) })
+        } catch (e: Exception) {
+            return false
+        }
+        return try {
+            future.get(budget, TimeUnit.MILLISECONDS)
+        } catch (e: Exception) {
+            future.cancel(true)
+            false
+        }
+    }
+
+    /**
+     * Writes the file as raw bytes into the stdin of `shell:cat > <remote>`.
+     *
+     * Unlike `sync:`, the shell service is a plain pipe: adblib's A_WRTE packets are handed to
+     * the shell's stdin verbatim, so no decoder is needed on the TV. Each packet stays under the
+     * negotiated 4096-byte maxdata (24-byte ADB header + 4000 bytes payload = 4024).
+     */
+    private fun stdinPush(local: File, remote: String, total: Long, onProgress: (Long, Long) -> Unit): Boolean {
+        val c = connection ?: return false
+        val stream = try {
+            c.open("shell:cat > '$remote' 2>/dev/null")
+        } catch (e: Exception) {
+            return false
+        }
+        try {
+            val buffer = ByteArray(4000)
+            var sent = 0L
+            local.inputStream().use { input ->
+                while (true) {
+                    val n = input.read(buffer)
+                    if (n <= 0) break
+                    writePacket(stream, buffer.copyOf(n))
+                    sent += n
+                    onProgress(sent, total)
+                }
+            }
+        } catch (e: Exception) {
+            return false
+        } finally {
+            // Closing the stream sends A_CLSE, which gives `cat` its EOF and flushes the file.
+            runCatching { stream.close() }
+        }
+        Thread.sleep(300)
+        return try {
+            val landed = shell("wc -c < '$remote' 2>/dev/null", 15_000).trim().toLongOrNull() ?: -1
+            landed == total
+        } catch (e: Exception) {
+            false
+        }
     }
 
     /** Native ADB sync transfer with packets small enough for the 4096-byte negotiated maxdata. */
