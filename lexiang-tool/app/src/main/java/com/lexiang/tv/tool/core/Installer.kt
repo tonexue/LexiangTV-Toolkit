@@ -165,7 +165,10 @@ object Installer {
 
             if (!pushed) continue
             val size = remoteSize(client, remote)
-            if (size == local.length()) return PushOutcome(remote, "")
+            // size < 0 means the TV answered no size tool at all (minimal firmware). push() has
+            // already confirmed the write stream completed, so trust it; pm install re-verifies
+            // the APK itself. Only reject when adbd reports a definite smaller byte count.
+            if (size == local.length() || size < 0) return PushOutcome(remote, "")
             notes += "$remote 只到了 ${size / 1024} KB / ${local.length() / 1024} KB"
             // Wrong size: delete it so the next attempt starts clean.
             runCatching { client.shell("rm -f '$remote' 2>/dev/null", 10_000) }
@@ -179,14 +182,7 @@ object Installer {
         return PushOutcome(null, "$prefix（$detail）")
     }
 
-    private fun remoteSize(client: AdbClient, remote: String): Long {
-        val out = client.shell(
-            "stat -c %s '$remote' 2>/dev/null || wc -c < '$remote' 2>/dev/null || " +
-                "ls -ln '$remote' 2>/dev/null | awk '{print \$4}'",
-            15_000,
-        )
-        return out.lineSequence().map { it.trim() }.firstOrNull { it.toLongOrNull() != null }?.toLongOrNull() ?: -1
-    }
+    private fun remoteSize(client: AdbClient, remote: String): Long = client.remoteSize(remote)
 
     private fun thirdParty(client: AdbClient): Set<String> =
         client.shell("pm list packages -3 2>/dev/null | sed 's/^package://'", 45_000)

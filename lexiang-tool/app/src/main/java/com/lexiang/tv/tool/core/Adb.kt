@@ -295,12 +295,10 @@ class AdbClient(
             runCatching { stream.close() }
         }
         Thread.sleep(300)
-        return try {
-            val landed = shell("wc -c < '$remote' 2>/dev/null", 15_000).trim().toLongOrNull() ?: -1
-            landed == total
-        } catch (e: Exception) {
-            false
-        }
+        // Never rely on the TV's shell for the size check: minimal firmwares (some 创维/雷鸟)
+        // have no `wc`, so a perfectly written file was reported as truncated and pushed down
+        // the failing base64 path. remoteSize() below is answered by adbd itself.
+        return sizeMatches(remote, total)
     }
 
     /** Native ADB sync transfer with packets small enough for the 4096-byte negotiated maxdata. */
@@ -338,11 +336,82 @@ class AdbClient(
         } finally {
             runCatching { stream.close() }
         }
-        return try {
-            val landed = shell("wc -c < '$remote' 2>/dev/null", 15_000).trim().toLongOrNull() ?: -1
-            landed == total
+        return sizeMatches(remote, total)
+    }
+
+    /**
+     * Confirm a transfer landed in full. The prime check is adbd's own sync STAT, which needs no
+     * shell binary at all. If neither sync nor any shell size tool answers (a truly minimal
+     * firmware), fall back to trusting the completed write stream: every packet was accepted and
+     * the stream closed cleanly. The APK's own signature/size is verified again by `pm install`,
+     * so a bad file still cannot be installed — the old code instead reported a GOOD transfer as
+     * "truncated" and threw it away on the failing base64 path.
+     */
+    private fun sizeMatches(remote: String, total: Long): Boolean {
+        val landed = remoteSize(remote)
+        return landed == total || landed < 0
+    }
+
+    /**
+     * File size on the TV, answered by adbd itself via the sync protocol's STAT command — no
+     * shell binary required. A minimal firmware may have no `stat`, `wc`, `ls` or `printf`, so a
+     * shell-based check reports a good transfer as truncated. STAT is part of the ADB sync
+     * service and works even on those sets.
+     *
+     * sync STAT request: "STAT" + le32(len) + path (no NUL).
+     * reply: "STAT" + mode(4) + size(4) + mtime(4) = 16 bytes, so size is at offset 8.
+     * Returns -1 when the file is missing or the TV cannot answer.
+     */
+    fun remoteSize(remote: String): Long {
+        val c = connection ?: return -1
+        val future = try {
+            ops.submit(Callable { syncStat(c, remote) })
         } catch (e: Exception) {
-            false
+            return -1
+        }
+        val viaSync = try {
+            future.get(12_000, TimeUnit.MILLISECONDS)
+        } catch (e: Exception) {
+            future.cancel(true)
+            -1L
+        }
+        if (viaSync >= 0) return viaSync
+        // Last resort for firmwares that reject the sync service entirely: shell size tools.
+        val out = runCatching {
+            shell("stat -c %s '$remote' 2>/dev/null || wc -c < '$remote' 2>/dev/null || ls -ln '$remote' 2>/dev/null | awk '{print \$5}'", 12_000)
+        }.getOrDefault("")
+        return out.lineSequence().map { it.trim() }.firstOrNull { it.toLongOrNull() != null }?.toLongOrNull() ?: -1
+    }
+
+    private fun syncStat(c: AdbConnection, remote: String): Long {
+        val stream = try {
+            c.open("sync:")
+        } catch (e: Exception) {
+            return -1
+        }
+        try {
+            writePacket(stream, packet("STAT", remote.toByteArray(Charsets.UTF_8)))
+            // Collect until the 16-byte STAT reply is complete (often arrives as one packet).
+            val out = ByteArrayOutputStream()
+            for (i in 0..40) {
+                val chunk = stream.read() ?: break
+                if (chunk.isEmpty()) continue
+                out.write(chunk)
+                val bytes = out.toByteArray()
+                if (bytes.size >= 16) {
+                    val id = String(bytes, 0, 4, Charsets.US_ASCII)
+                    // v1 (Android 4.x through current): id, mode, size, mtime — size @ 8.
+                    if (id == "STAT") return le32At(bytes, 8)
+                    // v2 newer adbd: id(4) error(4) dev(8) ino(8) mode(4) ... size(8) @ 40.
+                    if (id == "STA2" && bytes.size >= 48) return le64At(bytes, 40)
+                    if (id == "FAIL") return -1
+                }
+            }
+            return -1
+        } catch (e: Exception) {
+            return -1
+        } finally {
+            runCatching { stream.close() }
         }
     }
 
@@ -409,3 +478,17 @@ private fun le32(value: Int): ByteArray = byteArrayOf(
     ((value shr 16) and 0xFF).toByte(),
     ((value shr 24) and 0xFF).toByte(),
 )
+
+/** Read a little-endian 32-bit unsigned value at [off] (size fits in a Long on Android). */
+private fun le32At(b: ByteArray, off: Int): Long =
+    (b[off].toLong() and 0xFF) or
+        ((b[off + 1].toLong() and 0xFF) shl 8) or
+        ((b[off + 2].toLong() and 0xFF) shl 16) or
+        ((b[off + 3].toLong() and 0xFF) shl 24)
+
+/** Read a little-endian 64-bit value at [off] (sync v2 stat size). */
+private fun le64At(b: ByteArray, off: Int): Long {
+    var v = 0L
+    for (i in 0 until 8) v = v or ((b[off + i].toLong() and 0xFF) shl (8 * i))
+    return v
+}

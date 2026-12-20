@@ -16,39 +16,71 @@ import java.net.NetworkInterface
 import java.net.Socket
 
 /**
- * Finding a TV: the phone's own /24, 254 addresses, port 5555, 48 at a time. A TV that answers is
- * listed before the sweep ends, so the owner does not wait for the whole subnet.
+ * Finding a TV: the phone's own /24, 254 addresses, a set of ADB ports, 96 at a time. A TV that
+ * answers is listed before the sweep ends, so the owner does not wait for the whole subnet.
+ *
+ * Port 5555 is the ADB default, but several vendor firmwares (notably some 创维/酷开, TCL/雷鸟
+ * builds) move network ADB to 5556/5557/5558 etc. Scanning only 5555 made those sets invisible.
+ * Found addresses are encoded as "host" for 5555 and "host:port" otherwise, so the UI can show
+ * and connect with the right port without a separate data model.
  */
 object Devices {
 
     const val DEFAULT_PORT = 5555
 
+    /** Common network-ADB ports, default first. Kept short so the sweep stays fast. */
+    private val ADB_PORTS = intArrayOf(5555, 5556, 5557, 5558, 5554, 5559)
+
+    /** Encode a discovered endpoint: omit the default port to keep the list tidy. */
+    fun encode(host: String, port: Int): String = if (port == DEFAULT_PORT) host else "$host:$port"
+
+    /** Split a user entry or a discovered endpoint into host + port. Accepts "IP", "IP:port". */
+    fun split(input: String): Pair<String, Int> {
+        val raw = input.trim()
+        if (raw.isEmpty()) return "" to DEFAULT_PORT
+        val at = raw.lastIndexOf(':')
+        if (at > 0 && at < raw.length - 1) {
+            val port = raw.substring(at + 1).toIntOrNull()
+            if (port != null && port in 1..65535) return raw.substring(0, at) to port
+        }
+        return raw to DEFAULT_PORT
+    }
+
     suspend fun scan(onFound: (String) -> Unit = {}): List<String> = withContext(Dispatchers.IO) {
         val prefixes = localPrefixes()
         if (prefixes.isEmpty()) return@withContext emptyList()
         val found = mutableListOf<String>()
-        val gate = Semaphore(48)
+        val gate = Semaphore(96)
         coroutineScope {
             prefixes.flatMap { prefix -> (1..254).map { "$prefix.$it" } }
                 .map { ip ->
                     async(Dispatchers.IO) {
                         gate.withPermit {
-                            if (reachable(ip)) {
-                                synchronized(found) { found += ip }
-                                onFound(ip)
+                            // Default port first; stop at the first ADB port that answers so a
+                            // device is not listed several times and the sweep stays short.
+                            for (port in ADB_PORTS) {
+                                if (reachable(ip, port)) {
+                                    val endpoint = encode(ip, port)
+                                    synchronized(found) { found += endpoint }
+                                    onFound(endpoint)
+                                    break
+                                }
                             }
                         }
                     }
                 }
                 .awaitAll()
         }
-        found.distinct().sortedBy { it.substringAfterLast('.').toIntOrNull() ?: 0 }
+        found.distinct().sortedBy {
+            val (host, _) = split(it)
+            host.substringAfterLast('.').toIntOrNull() ?: 0
+        }
     }
 
-    private fun reachable(ip: String): Boolean {
+    private fun reachable(ip: String, port: Int): Boolean {
         return runCatching {
             Socket().use { socket ->
-                socket.connect(InetSocketAddress(ip, DEFAULT_PORT), 420)
+                socket.connect(InetSocketAddress(ip, port), 700)
                 true
             }
         }.getOrDefault(false)

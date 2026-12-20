@@ -534,7 +534,7 @@ private fun IpField(value: String, onChange: (String) -> Unit) {
             GlyphIcon(Glyph.Wifi, Ink.faint, 16.dp)
             Spacer(Modifier.width(10.dp))
             Box(Modifier.weight(1f)) {
-                if (value.isEmpty()) Label("电视 IP，例如 192.168.1.20", size = 13.sp, color = Ink.faint)
+                if (value.isEmpty()) Label("电视 IP，可加端口 如 192.168.1.20:5557", size = 12.sp, color = Ink.faint)
                 BasicTextField(
                     value = value,
                     onValueChange = onChange,
@@ -545,7 +545,6 @@ private fun IpField(value: String, onChange: (String) -> Unit) {
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
-            Label(":5555", size = 10.sp, color = Ink.faint)
         }
     }
 }

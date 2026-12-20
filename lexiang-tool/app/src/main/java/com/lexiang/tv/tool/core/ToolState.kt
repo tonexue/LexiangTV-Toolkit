@@ -203,10 +203,22 @@ class ToolState(private val app: Context) {
 
     // ---- connection ----
 
-    suspend fun connect(host: String, port: Int = Devices.DEFAULT_PORT) {
+    suspend fun connect(hostInput: String, portInput: Int = Devices.DEFAULT_PORT) {
         if (connecting) return
         connecting = true
         connectError = null
+        // Accept a pasted "192.168.1.40:5557" as well as a plain IP, so a TV on a non-default
+        // ADB port can be reached without hunting through the scan list.
+        val (parsedHost, parsedPort) = Devices.split(hostInput)
+        val host = parsedHost
+        // An explicit port argument wins; otherwise use the one embedded in the input.
+        val port = if (portInput != Devices.DEFAULT_PORT) portInput else parsedPort
+        if (host.isBlank()) {
+            connecting = false
+            connectError = "请先输入电视 IP"
+            say(connectError.orEmpty())
+            return
+        }
         connectNote = "正在连接 $host:$port…"
         beginTask("连接电视", "正在连接 $host:$port")
         val crypto = withContext(Dispatchers.IO) { AdbKeys.load(app) }
@@ -1242,15 +1254,13 @@ class ToolState(private val app: Context) {
                 // SEND fails when the folder is not there yet; the desktop reads it back later.
                 s.client.shell("mkdir -p /sdcard/Pictures/LexiangTV", 15_000)
                 s.client.push(file, remote, onProgress = { sent, total -> progress(sent, total) })
-                // A truncated 0-byte file used to be reported as success. Verify what actually
-                // landed before claiming the wallpaper was delivered.
-                val landed = runCatching {
-                    s.client.shell("stat -c %s '$remote' 2>/dev/null || wc -c < '$remote'", 15_000)
-                        .lineSequence().map { it.trim() }
-                        .firstOrNull { it.toLongOrNull() != null }?.toLongOrNull() ?: -1
-                }.getOrDefault(-1)
-                if (landed != file.length()) {
-                    throw AdbException("图片只传到电视 ${fmtBytes(landed.coerceAtLeast(0))}，不完整，请重试")
+                // A truncated 0-byte file used to be reported as success. Verify via adbd's own
+                // sync STAT — never shell `stat`/`wc`, which minimal firmwares lack (that made a
+                // good transfer look truncated). -1 means no size tool answered; push() already
+                // confirmed the write completed, so trust it.
+                val landed = runCatching { s.client.remoteSize(remote) }.getOrDefault(-1)
+                if (landed >= 0 && landed != file.length()) {
+                    throw AdbException("图片只传到电视 ${fmtBytes(landed)}，不完整，请重试")
                 }
             }
             val target = inferTarget()
