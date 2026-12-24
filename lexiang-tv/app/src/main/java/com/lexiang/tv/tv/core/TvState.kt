@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.BitmapFactory
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import androidx.compose.runtime.getValue
@@ -83,6 +84,16 @@ class TvState(private val app: Application) {
     var onlineLoading by mutableStateOf(false); private set
     var onlineError by mutableStateOf<String?>(null); private set
     var onlineStates by mutableStateOf<Map<String, OnlineInstallState>>(emptyMap()); private set
+
+    // ---- GitHub TV app store ----
+    var storeReleases by mutableStateOf<Map<String, DesktopRelease>>(emptyMap()); private set
+    var storeIcons by mutableStateOf<Map<String, ImageBitmap>>(emptyMap()); private set
+    var storeStates by mutableStateOf<Map<String, OnlineInstallState>>(emptyMap()); private set
+    var storeCategory by mutableStateOf(StoreCategory.ALL)
+    var storeSort by mutableStateOf(0) // 0 = popular (stars), 1 = name
+    var storeLoading by mutableStateOf(false); private set
+    var storeError by mutableStateOf<String?>(null); private set
+    var storeMirror by mutableStateOf<String?>(null); private set
 
     var mirrorChoice by mutableStateOf(prefs.getString("mirror", Mirrors.AUTO) ?: Mirrors.AUTO)
         private set
@@ -718,6 +729,143 @@ class TvState(private val app: Application) {
                 }
             } catch (e: Exception) {
                 updateOnline(item.id) { it.copy(working = false, failed = true, detail = e.message ?: "安装失败") }
+            }
+        }
+    }
+
+    // ---- GitHub TV app store ----
+
+    /** The catalog filtered by category and ordered by popularity or name. */
+    fun visibleStoreApps(): List<StoreApp> {
+        val base = if (storeCategory == StoreCategory.ALL) {
+            StoreCatalog.all
+        } else {
+            StoreCatalog.all.filter { it.category == storeCategory }
+        }
+        return if (storeSort == 1) base.sortedBy { it.label.lowercase() }
+        else base.sortedByDescending { it.stars }
+    }
+
+    fun currentMirrorLabel(): String {
+        val id = lastGoodMirror ?: Github.lastGood
+        return Mirrors.byId(id)?.label ?: "自动多通道"
+    }
+
+    fun fetchStore(force: Boolean = false) {
+        if (storeLoading) return
+        if (storeReleases.isNotEmpty() && !force) return
+        if (force) Github.resetDead()
+        storeLoading = true
+        storeError = null
+        beginTask("应用商店", "正在获取 GitHub 应用版本（多通道）")
+        scope.launch {
+            val failures = Collections.synchronizedList(mutableListOf<String>())
+            val all = StoreCatalog.all
+            val done = java.util.concurrent.CountDownLatch(all.size)
+            // Every app is probed concurrently; each posts its own version and icon as soon as it
+            // lands so the grid fills in gradually instead of waiting for the slowest repository.
+            for (item in all) {
+                launch(io) {
+                    try {
+                        val release = runCatching {
+                            Github.latestAny(item.repo, item.label, mirrorChoice, lastGoodMirror)
+                        }.onFailure { failures += "${item.label}：${it.message}" }.getOrNull()
+                        val icon = runCatching {
+                            val bytes = fetchImage(item.iconUrl)
+                            bytes?.let { decodeIcon(it) }
+                        }.getOrNull()
+                        main.post {
+                            if (release != null) {
+                                storeReleases = storeReleases + (item.repo to release)
+                                rememberMirror()
+                                storeMirror = currentMirrorLabel()
+                            }
+                            if (icon != null) storeIcons = storeIcons + (item.id to icon)
+                        }
+                    } finally {
+                        done.countDown()
+                    }
+                }
+            }
+            withContext(io) { done.await() }
+            storeLoading = false
+            storeMirror = currentMirrorLabel()
+            val ok = storeReleases.size
+            if (ok == 0) {
+                val reason = failures.firstOrNull()?.substringAfter("：")?.take(60) ?: "网络不可用"
+                storeError = "读不到应用版本（$reason），稍后再试"
+                endTask(false, storeError.orEmpty())
+            } else {
+                val msg = if (ok == all.size) "已加载 $ok 款应用（线路：${storeMirror}）"
+                          else "已加载 $ok/${all.size} 款应用，部分读取失败（线路：${storeMirror}）"
+                endTask(true, msg)
+            }
+        }
+    }
+
+    private fun updateStore(id: String, block: (OnlineInstallState) -> OnlineInstallState) {
+        storeStates = storeStates + (id to block(storeStates[id] ?: OnlineInstallState()))
+    }
+
+    fun installStore(item: StoreApp) {
+        if (storeStates[item.id]?.working == true) return
+        updateStore(item.id) { OnlineInstallState(working = true, detail = "正在查找最新版本…") }
+        scope.launch {
+            try {
+                val release = storeReleases[item.repo] ?: withContext(io) {
+                    Github.latestAny(item.repo, item.label, mirrorChoice, lastGoodMirror)
+                }.also {
+                    storeReleases = storeReleases + (item.repo to it)
+                    rememberMirror()
+                    storeMirror = currentMirrorLabel()
+                }
+                var asset = Github.pickApk(release.assets, Build.SUPPORTED_ABIS)
+                if (asset == null) {
+                    val found = withContext(io) { Github.findApkInHistory(item.repo, mirrorChoice, lastGoodMirror) }
+                    if (found == null) {
+                        updateStore(item.id) { it.copy(working = false, failed = true, detail = "最近 ${Github.HISTORY_LIMIT} 个版本都没有 APK") }
+                        return@launch
+                    }
+                    asset = found.second
+                }
+                val dest = File(app.cacheDir, "store-${item.id}.apk")
+                if (!dest.isFile || dest.length() < 200_000) {
+                    if (dest.exists()) dest.delete()
+                    updateStore(item.id) { OnlineInstallState(working = true, detail = "正在下载 ${asset.name}", progress = 0f) }
+                    log("下载 ${item.label} ${asset.name}")
+                    val winner = withContext(io) {
+                        Github.download(asset, dest, mirrorChoice, lastGoodMirror) { sent, total ->
+                            val p = if (total > 0) (sent.toFloat() / total).coerceIn(0f, 1f) else 0f
+                            main.post {
+                                updateStore(item.id) {
+                                    it.copy(working = true, detail = "正在下载 ${fmtBytes(sent)} / ${fmtBytes(total)}", progress = p)
+                                }
+                            }
+                        }
+                    }
+                    rememberMirror()
+                    storeMirror = winner.label
+                }
+                if (!dest.isFile || dest.length() < 200_000) {
+                    updateStore(item.id) { it.copy(working = false, failed = true, detail = "下载不完整，请重试") }
+                    return@launch
+                }
+                if (!ApkInstaller.canInstall(app)) {
+                    updateStore(item.id) { it.copy(working = false, failed = true, detail = "请先允许本应用安装应用，返回后再点一次") }
+                    say(ApkInstaller.openInstallPermission(app))
+                    return@launch
+                }
+                updateStore(item.id) { it.copy(working = true, detail = "正在打开系统安装器…", progress = 1f) }
+                val err = withContext(io) { ApkInstaller.install(app, dest) }
+                if (err.isNotEmpty()) {
+                    updateStore(item.id) { it.copy(working = false, failed = true, detail = err) }
+                } else {
+                    updateStore(item.id) { it.copy(working = false, done = true, progress = 1f, detail = "已打开安装器，请在电视上用遥控器确认安装") }
+                    say("请在电视上确认安装 ${item.label}")
+                    log("打开安装器：${item.label} ${release.tag}（线路：${storeMirror}）")
+                }
+            } catch (e: Exception) {
+                updateStore(item.id) { it.copy(working = false, failed = true, detail = e.message ?: "安装失败") }
             }
         }
     }

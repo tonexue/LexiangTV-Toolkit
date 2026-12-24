@@ -179,6 +179,83 @@ object OnlineCatalog {
     fun find(id: String): OnlineItem? = all.firstOrNull { it.id == id }
 }
 
+// ---- GitHub TV app store ----
+
+enum class StoreCategory(val label: String) {
+    ALL("全部"), LAUNCHER("桌面"), VIDEO("影视"), LIVE("直播"), TOOL("工具"),
+}
+
+data class StoreApp(
+    val id: String,
+    val label: String,
+    val repo: String,
+    val category: StoreCategory,
+    val intro: String,
+    val stars: Int,
+    val tags: String,
+    val iconUrl: String,
+) {
+    val starText: String get() = when {
+        stars >= 1000 -> String.format(Locale.US, "%.1fk", stars / 1000.0)
+        else -> stars.toString()
+    }
+}
+
+/**
+ * Curated, real GitHub projects that ship an Android TV APK in their Releases. Stars are a
+ * snapshot used for the "popular" ranking; versions and APK links are always fetched live so the
+ * store never serves a stale download. Every item is installed through the multi-mirror race in
+ * [Github.download], which automatically falls back when github.com is slow or blocked.
+ */
+object StoreCatalog {
+    private fun icon(owner: String) = "https://github.com/$owner.png"
+
+    val all = listOf(
+        StoreApp("clash", "Clash Meta", "MetaCubeX/ClashMetaForAndroid", StoreCategory.TOOL,
+            "规则代理客户端，支持多协议与自定义规则；TV 上常配合网络环境使用。", 52142, "网络 · 开源", icon("MetaCubeX")),
+        StoreApp("smarttube", "SmartTube", "yuliskov/SmartTube", StoreCategory.VIDEO,
+            "Android TV 上最热门的开源 YouTube 客户端，无广告、支持 SponsorBlock 与 8K/HDR。", 37515, "YouTube · 无广告", icon("yuliskov")),
+        StoreApp("aerial", "Aerial TV", "pengchujin/aerial-tv", StoreCategory.LAUNCHER,
+            "参照 tvOS 设计的国产电视桌面，航拍壁纸与屏保，无广告、开机自动接管。", 15359, "航拍桌面 · 屏保", icon("pengchujin")),
+        StoreApp("oktv", "OK影视", "FongMi/Release", StoreCategory.VIDEO,
+            "FongMi 出品的 TV 影视播放器，支持自定义接口与 leanback 遥控操作。", 8137, "影视 · 自定义源", icon("FongMi")),
+        StoreApp("freemytv", "Free My TV", "simbasjungles/free-my-tv", StoreCategory.LAUNCHER,
+            "跨平台无广告桌面，支持 Google TV / webOS / Tizen，一键还原原生界面。", 7338, "无广告 · 跨平台", icon("simbasjungles")),
+        StoreApp("mytv", "我的电视·〇", "lizongying/my-tv-0", StoreCategory.VIDEO,
+            "可自定义视频源的电视播放软件，轻量、遥控器友好。", 4649, "影视 · 自定义源", icon("lizongying")),
+        StoreApp("projectivy", "Projectivy Launcher", "spocky/miproja1", StoreCategory.LAUNCHER,
+            "高度可定制的 Android TV 桌面，支持后台应用保活、自定义底栏与外观。", 2573, "桌面 · 可定制", icon("spocky")),
+        StoreApp("tvbro", "TV Bro", "truefedex/tv-bro", StoreCategory.TOOL,
+            "专为遥控器优化的 Android TV 浏览器，支持书签与鼠标模式。", 2057, "浏览器 · 遥控器", icon("truefedex")),
+        StoreApp("halo", "Halo TV", "Null9797/halo-tv", StoreCategory.LAUNCHER,
+            "基于 Aerial 的电视桌面，提供标准/守护/轻量三版，支持自定义底栏与山海一日。", 1939, "衍生桌面 · 守护", icon("Null9797")),
+        StoreApp("gentv", "GenTV", "Elaine-Lynn/GenTV", StoreCategory.LAUNCHER,
+            "无广告 Android TV 桌面，自带手机遥控、应用管理、壁纸与桌面清理。", 1440, "无广告 · 手机遥控", icon("Elaine-Lynn")),
+        StoreApp("owntv", "OwnTV", "ahXN00/OwnTV", StoreCategory.LIVE,
+            "原生 Android TV IPTV 播放器，Compose for TV + ExoPlayer/mpv，支持 Xtream/M3U 与 EPG。", 1025, "IPTV · EPG", icon("ahXN00")),
+        StoreApp("avbox", "AVBox", "XiaochangXu/AVBox", StoreCategory.VIDEO,
+            "Material Design 3 风格的多平台 TVBox 影视客户端。", 976, "影视 · MD3", icon("XiaochangXu")),
+        StoreApp("twitch", "SmartTwitchTV", "fgl27/SmartTwitchTV", StoreCategory.LIVE,
+            "面向智能电视与 Web 系统的 Twitch 客户端，让电视也能看直播。", 711, "Twitch · 直播", icon("fgl27")),
+        StoreApp("quiettv", "Quiet TV", "BeatsAD/quiet-tv", StoreCategory.LAUNCHER,
+            "面向国产电视的轻量桌面，支持应用配置、可恢复精简与机型验证。", 349, "轻量桌面 · 国产适配", icon("BeatsAD")),
+        StoreApp("tvbox", "TVBox", "ZxxXinI/tvbox", StoreCategory.VIDEO,
+            "面向 Android 9+ 电视的影视播放应用，支持直播点播与遥控器操作。", 342, "影视 · 直播", icon("ZxxXinI")),
+        StoreApp("opentv", "OpenTV", "opentvproject/opentv", StoreCategory.LIVE,
+            "免费开源 IPTV 播放器，覆盖 Android TV / Fire TV / 手机，无需账号与订阅。", 297, "IPTV · 免费", icon("opentvproject")),
+        StoreApp("tiviate", "Tiviate", "Amitk2108/tiviate", StoreCategory.LIVE,
+            "免费开源 IPTV / TiviMate 替代，支持 M3U、Xtream Codes、XMLTV 与 41 种语言。", 239, "IPTV · 开源", icon("Amitk2108")),
+        StoreApp("once", "ONCE", "fk0u/once-home", StoreCategory.LAUNCHER,
+            "干净无广告的 Android TV 桌面与直播应用，含 DVR、EPG 与多端同步。", 234, "桌面 · 无广告", icon("fk0u")),
+        StoreApp("couchy", "Couchy Launcher", "conreo/couchy-launcher", StoreCategory.LAUNCHER,
+            "快速、私密的一屏式 Android TV 桌面，无广告、无追踪、无账号。", 180, "桌面 · 极简", icon("conreo")),
+        StoreApp("meetube", "MeeTube TV", "yashoncode/meetube-tv", StoreCategory.VIDEO,
+            "界面精美的 YouTube TV 客户端，无广告、支持 SponsorBlock 与玻璃拟态 UI。", 170, "YouTube · 无广告", icon("yashoncode")),
+    )
+
+    val categories = StoreCategory.entries.toList()
+}
+
 /** The self-update offered by the project's GitHub release (TV asset only). */
 data class AppUpdate(
     val tag: String,

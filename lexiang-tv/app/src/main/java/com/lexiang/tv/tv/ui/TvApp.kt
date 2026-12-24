@@ -46,6 +46,7 @@ private val tabs = listOf(
     Tab("应用", Glyph.Grid),
     Tab("桌面", Glyph.Monitor),
     Tab("推送", Glyph.Upload),
+    Tab("商店", Glyph.Git),
 )
 
 @Composable
@@ -83,6 +84,7 @@ fun TvApp(state: TvState) {
             2 -> state.loadApps()
             3 -> state.loadLaunchers(force = true)
             4 -> state.startPushServer()
+            5 -> state.fetchStore()
         }
     }
 
@@ -124,6 +126,7 @@ fun TvApp(state: TvState) {
                     2 -> AppsScreen(state)
                     3 -> DesktopScreen(state, onOpenOnline = { onlineOpen = true; state.fetchOnline() })
                     4 -> PushScreen(state)
+                    5 -> StoreScreen(state)
                 }
             }
         }

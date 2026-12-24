@@ -468,6 +468,48 @@ object Github {
         return text ?: throw TvException("搜索失败：所有线路都不通或被限流")
     }
 
+    /**
+     * Picks the APK that best fits this TV from a release's assets. A single release often ships
+     * several ABI builds plus phone variants and oversized browser bundles; installing the wrong one
+     * gives an opaque "app not installed" error on the TV. Prefers a build matching the device's
+     * supported ABIs, penalises `mobile`/`phone`/`geckoIncluded`/`guard`/`lite` variants, and lightly
+     * favours a moderate size.
+     */
+    fun pickApk(assets: List<ReleaseAsset>, supportedAbis: Array<String>): ReleaseAsset? {
+        val apks = assets.filter { it.name.endsWith(".apk", ignoreCase = true) }
+        if (apks.isEmpty()) return null
+        val abis = supportedAbis.toList()
+        val isX86Device = abis.firstOrNull()?.startsWith("x86", ignoreCase = true) == true
+        fun norm(s: String) = s.lowercase().replace(Regex("[_-]"), "")
+        fun score(a: ReleaseAsset): Int {
+            val n = norm(a.name)
+            var s = 0
+            val abiIdx = abis.indexOfFirst { abi ->
+                val k = norm(abi)
+                n.contains(k) || (k.startsWith("x86") && n.contains("x86"))
+            }
+            if (abiIdx >= 0) s += 120 - abiIdx * 12
+            if (n.contains("universal")) s += 65
+            if (n.contains("leanback") || n.contains("tv")) s += 35
+            if (n.contains("standard")) s += 25
+            if (n.contains("release")) s += 10
+            if (n.contains("mobile") || n.contains("phone")) s -= 140
+            if (n.contains("gecoincluded")) s -= 140
+            if (n.contains("guard") || n.contains("lite")) s -= 30
+            if (n.contains("x86") && !isX86Device) s -= 90
+            if ((n.contains("arm64") || n.contains("armeabi")) && isX86Device) s -= 30
+            s += when {
+                a.sizeMb <= 0.0 -> 0
+                a.sizeMb < 8.0 -> 15
+                a.sizeMb < 45.0 -> 10
+                a.sizeMb < 90.0 -> 0
+                else -> -20
+            }
+            return s
+        }
+        return apks.maxByOrNull { score(it) }
+    }
+
     /** Bytes from a raw URL (used for desktop thumbnails), through a mirror. */
     fun bytes(url: String, timeoutMs: Int = 20_000): ByteArray {
         val connection = open(url, 12_000, timeoutMs)
