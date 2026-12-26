@@ -69,7 +69,7 @@ fun LexiangApp() {
     var showReport by remember { mutableStateOf(false) }
     var showLogs by remember { mutableStateOf(false) }
     var onlineDesktops by remember { mutableStateOf(false) }
-    var githubApps by remember { mutableStateOf(false) }
+    var marketOpen by remember { mutableStateOf(false) }
     var themeSheet by remember { mutableStateOf(false) }
     var rewardSheet by remember { mutableStateOf(false) }
     var pushOpen by remember { mutableStateOf(false) }
@@ -118,7 +118,7 @@ fun LexiangApp() {
                         onRemote = { remote = true },
                         onTab = { state.tab = it },
                         onDesktop = { desktopFocus = it },
-                        onGithubApps = { githubApps = true },
+                        onGithubApps = { marketOpen = true },
                         onPush = { pushOpen = true },
                         onTheme = { themeSheet = true },
                         onReward = { rewardSheet = true },
@@ -141,7 +141,7 @@ fun LexiangApp() {
                         onReport = { showReport = true },
                         onLogs = { showLogs = true },
                         onGuide = { guide = true },
-                        onGithubApps = { githubApps = true },
+                        onGithubApps = { marketOpen = true },
                         onTab = { state.tab = it },
                     )
                 }
@@ -175,7 +175,7 @@ fun LexiangApp() {
         if (remote) RemoteSheet(state, scope) { remote = false }
         desktopFocus?.let { focus -> DesktopSheet(state, scope, focus) { desktopFocus = null } }
         if (onlineDesktops) OnlineDesktopSheet(state, scope) { onlineDesktops = false }
-        if (githubApps) GithubAppSearchSheet(state, scope) { githubApps = false }
+        if (marketOpen) MarketPage(state, scope) { marketOpen = false }
         if (showCandidates) HomeCandidatesSheet(state, scope) { showCandidates = false }
         if (showReport) ReportSheet(state) { showReport = false }
         if (showLogs) LogsSheet(state) { showLogs = false }

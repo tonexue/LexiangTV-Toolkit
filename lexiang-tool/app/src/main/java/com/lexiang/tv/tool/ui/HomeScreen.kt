@@ -278,7 +278,7 @@ private fun ToolGrid(
         ToolDef("推送壁纸", "相册直接换", Glyph.Picture, Ink.violet, onPush),
         ToolDef("安装 APK", "从手机装到电视", Glyph.Box, Ink.blue, onPush),
         ToolDef("应用管理", "停用 · 卸载", Glyph.Grid, Ink.amberSoft, onApps),
-        ToolDef("GitHub 应用", "搜电视应用", Glyph.Search, Ink.violet, onGithub),
+        ToolDef("GitHub 商城", "热度 · 排名 · 搜索", Glyph.Git, Ink.violet, onGithub),
         ToolDef("桌面守护", "防止被抢回", Glyph.Shield, Ink.mint, onGuard),
     )
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {

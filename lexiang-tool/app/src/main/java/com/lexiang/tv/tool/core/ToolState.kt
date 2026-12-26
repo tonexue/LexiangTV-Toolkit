@@ -43,6 +43,7 @@ class ToolState(private val app: Context) {
     private val main = Handler(Looper.getMainLooper())
     private val prefs = app.getSharedPreferences("lexiang", Context.MODE_PRIVATE)
     private val guardScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val marketScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var guardJob: Job? = null
     private var installedTarget: DesktopTarget? = null
     private var updateChecked = false
@@ -98,6 +99,21 @@ class ToolState(private val app: Context) {
     var appSearchResults by mutableStateOf<List<GithubAppHit>>(emptyList()); private set
     var appSearching by mutableStateOf(false); private set
     var appSearchError by mutableStateOf<String?>(null); private set
+
+    // ---- live GitHub app market (weekly / stars / search) ----
+    var marketRank by mutableStateOf(MarketRank.WEEKLY)
+    var marketQuery by mutableStateOf("")
+    var marketRepos by mutableStateOf<List<MarketRepo>>(emptyList()); private set
+    var marketLoading by mutableStateOf(false); private set
+    var marketError by mutableStateOf<String?>(null); private set
+    /** Key present = probed; value non-null = a TV-installable APK was found. */
+    var marketApks by mutableStateOf<Map<String, MarketApk?>>(emptyMap()); private set
+    var marketIcons by mutableStateOf<Map<String, ImageBitmap>>(emptyMap()); private set
+    var marketOnlyInstallable by mutableStateOf(false)
+    var marketMirror by mutableStateOf<String?>(null); private set
+    private var weeklyCache: List<MarketRepo>? = null
+    private var starsCache: List<MarketRepo>? = null
+    private var lastMarketQuery = ""
 
     /** "auto" or a [Mirrors] id, remembered between visits. */
     var mirrorChoice by mutableStateOf(prefs.getString("mirror", Mirrors.AUTO) ?: Mirrors.AUTO)
@@ -1015,6 +1031,172 @@ class ToolState(private val app: Context) {
             endTask(false, message)
             say(message)
         }
+    }
+
+    // ---- live GitHub app market (weekly / stars / search) ----
+
+    suspend fun selectMarketRank(rank: MarketRank) {
+        if (marketRank == rank) return
+        marketRank = rank
+        loadMarket()
+    }
+
+    fun changeMarketQuery(value: String) {
+        marketQuery = value
+    }
+
+    suspend fun submitMarketQuery(query: String) {
+        val q = query.trim()
+        if (q.isEmpty()) return
+        marketRank = MarketRank.SEARCH
+        marketQuery = q
+        loadMarket(force = true)
+    }
+
+    suspend fun loadMarket(force: Boolean = false) {
+        if (marketLoading) return
+        val rank = marketRank
+        val query = marketQuery.trim()
+        if (rank == MarketRank.SEARCH && query.isEmpty()) {
+            marketRepos = emptyList()
+            marketError = null
+            return
+        }
+        if (!force && rank == MarketRank.WEEKLY && weeklyCache != null) {
+            marketRepos = weeklyCache!!
+            marketError = null
+            marketMirror = activeMirror
+            probeMarketApks(weeklyCache!!)
+            loadMarketIcons(weeklyCache!!)
+            return
+        }
+        if (!force && rank == MarketRank.STARS && starsCache != null) {
+            marketRepos = starsCache!!
+            marketError = null
+            marketMirror = activeMirror
+            probeMarketApks(starsCache!!)
+            loadMarketIcons(starsCache!!)
+            return
+        }
+        if (!force && rank == MarketRank.SEARCH && query == lastMarketQuery && marketRepos.isNotEmpty()) return
+        marketLoading = true
+        marketError = null
+        beginTask(
+            when (rank) {
+                MarketRank.WEEKLY -> "本周热度榜"
+                MarketRank.STARS -> "按星排名"
+                MarketRank.SEARCH -> "搜索应用"
+            },
+            "正在读取 GitHub 项目（多通道）",
+        )
+        try {
+            val list = withContext(Dispatchers.IO) {
+                when (rank) {
+                    MarketRank.WEEKLY -> Market.weekly(mirrorChoice, lastGoodMirror)
+                    MarketRank.STARS -> Market.byStars(mirrorChoice, lastGoodMirror)
+                    MarketRank.SEARCH -> Market.search(query, mirrorChoice, lastGoodMirror)
+                }
+            }
+            rememberMirror()
+            when (rank) {
+                MarketRank.WEEKLY -> weeklyCache = list
+                MarketRank.STARS -> starsCache = list
+                MarketRank.SEARCH -> lastMarketQuery = query
+            }
+            marketRepos = list
+            marketLoading = false
+            marketMirror = activeMirror
+            val msg = if (rank == MarketRank.SEARCH) "找到 ${list.size} 个相关项目" else "已加载 ${list.size} 个热门项目"
+            log(msg)
+            endTask(true, msg)
+            probeMarketApks(list)
+            loadMarketIcons(list)
+        } catch (e: Exception) {
+            marketLoading = false
+            marketError = e.message ?: "读取失败，请重试"
+            endTask(false, marketError.orEmpty())
+            say(marketError.orEmpty())
+        }
+    }
+
+    /** The connected TV's ABI list, falling back to common TV architectures before connecting. */
+    private fun tvAbis(): Array<String> {
+        val primary = info?.abi?.trim().orEmpty()
+        val fallback = listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+        return if (primary.isNotEmpty()) {
+            (listOf(primary) + fallback.filterNot { it.equals(primary, ignoreCase = true) }).toTypedArray()
+        } else fallback.toTypedArray()
+    }
+
+    /** Loads owner avatars once, racing mirrors via the shared [fetchImage] helper. */
+    private fun loadMarketIcons(list: List<MarketRepo>) {
+        if (list.isEmpty()) return
+        marketScope.launch {
+            val gate = java.util.concurrent.Semaphore(6)
+            list.map { item ->
+                async {
+                    if (item.repo in marketIcons) return@async
+                    gate.acquire()
+                    try {
+                        val bytes = fetchImage(item.iconUrl)
+                        val icon = bytes?.let { decodeThumb(it, square = true) }
+                        if (icon != null) main.post { marketIcons = marketIcons + (item.repo to icon) }
+                    } finally {
+                        gate.release()
+                    }
+                }
+            }.awaitAll()
+        }
+    }
+
+    /** Probes each repo for a TV-installable APK with limited concurrency, filling cards gradually. */
+    private fun probeMarketApks(list: List<MarketRepo>) {
+        if (list.isEmpty()) return
+        val abis = tvAbis()
+        val picked = mirrorChoice
+        val lastGood = lastGoodMirror
+        marketScope.launch {
+            val gate = java.util.concurrent.Semaphore(4)
+            list.map { item ->
+                async {
+                    gate.acquire()
+                    try {
+                        if (item.repo in marketApks) return@async
+                        val apk = Market.bestApk(item.repo, item.label, picked, lastGood, abis)
+                        main.post { marketApks = marketApks + (item.repo to apk) }
+                    } finally {
+                        gate.release()
+                    }
+                }
+            }.awaitAll()
+        }
+    }
+
+    fun visibleMarketRepos(): List<MarketRepo> {
+        val base = marketRepos
+        return if (marketOnlyInstallable) base.filter { marketApks[it.repo] != null } else base
+    }
+
+    /** Download the chosen TV APK and push it to the connected TV through the existing pipeline. */
+    suspend fun installMarket(item: MarketRepo) {
+        if (session == null) {
+            say("请先连接电视，再安装商城应用")
+            return
+        }
+        if (task.running) {
+            say("请等当前任务完成")
+            return
+        }
+        val apk = marketApks[item.repo] ?: withContext(Dispatchers.IO) {
+            Market.bestApk(item.repo, item.label, mirrorChoice, lastGoodMirror, tvAbis())
+        }.also { main.post { marketApks = marketApks + (item.repo to it) } }
+        if (apk == null) {
+            val message = "这个仓库最近 ${Github.HISTORY_LIMIT} 个版本都没有 APK，可打开 GitHub 页面查看源码"
+            say(message)
+            return
+        }
+        val safe = item.repo.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        installAsset(apk.asset, "${item.label} ${apk.tag}", "market-$safe")
     }
 
     suspend fun installDesktop(specId: String, flavor: String) {

@@ -122,7 +122,7 @@ fun ProfileScreen(
                 Divider(Modifier.padding(start = 58.dp))
                 ProfileRow(Glyph.Link, Ink.violet, "运行日志", "最近 120 步操作", onLogs)
                 Divider(Modifier.padding(start = 58.dp))
-                ProfileRow(Glyph.Search, Ink.amberSoft, "GitHub 应用搜索", "搜电视应用并安装", onGithubApps)
+                ProfileRow(Glyph.Git, Ink.amberSoft, "GitHub 应用商城", "本周热度 · 按星排名 · 搜索安装", onGithubApps)
             }
         }
 

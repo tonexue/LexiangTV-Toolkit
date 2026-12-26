@@ -1,5 +1,10 @@
 package com.lexiang.tv.tool.core
 
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+
 /** A TV the phone has connected to before, kept so the next visit is one tap. */
 data class SavedDevice(val host: String, val port: Int, val name: String, val lastSeen: Long)
 
@@ -278,4 +283,47 @@ data class GuardState(
     val pkg: String = "",
     val lastCheck: String = "",
     val restores: Int = 0,
+)
+
+// ---- live GitHub app market (weekly / stars / search) ----
+
+enum class MarketRank(val label: String, val hint: String) {
+    WEEKLY("本周热度", "近 7 天活跃 · 按 Star 与更新热度"),
+    STARS("按星排名", "GitHub 全时段 Star 总榜"),
+    SEARCH("搜索结果", "在 Android TV 开源项目中搜索"),
+}
+
+/** A live GitHub repository returned by the market's weekly / stars / search queries. */
+data class MarketRepo(
+    val repo: String,
+    val label: String,
+    val desc: String,
+    val stars: Int,
+    val forks: Int,
+    val updatedAt: String,
+    val createdAt: String,
+    val language: String?,
+    val topics: List<String>,
+    val iconUrl: String,
+    val heat: Int = 0,
+    val isNewThisWeek: Boolean = false,
+) {
+    val starText: String get() = when {
+        stars >= 1000 -> String.format(Locale.US, "%.1fk", stars / 1000.0)
+        else -> stars.toString()
+    }
+
+    /** Days since the last push, from ISO-8601 `updatedAt`. */
+    val daysAgo: Int get() = runCatching {
+        val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
+        val parsed = fmt.parse(updatedAt)?.time ?: return@runCatching 999
+        val ms = System.currentTimeMillis() - parsed
+        (ms / 86_400_000L).toInt().coerceAtLeast(0)
+    }.getOrDefault(999)
+}
+
+/** The best TV-compatible APK found in a repository's releases, plus its tag. */
+data class MarketApk(
+    val asset: ReleaseAsset,
+    val tag: String,
 )
