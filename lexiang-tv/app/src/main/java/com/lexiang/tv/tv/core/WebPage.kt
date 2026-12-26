@@ -4,6 +4,9 @@ package com.lexiang.tv.tv.core
 object WebPage {
 
     fun uploadPage(): String = PAGE
+
+    /** Phone page for typing a Chinese search keyword into the TV's GitHub app market. */
+    fun searchPage(): String = SEARCH_PAGE
 }
 
 private const val PAGE = """<!doctype html>
@@ -241,6 +244,85 @@ footer{text-align:center;font-size:11px;color:#5F6B85;margin-top:6px;line-height
   poll();
   setInterval(poll, 1500);
 })();
+</script>
+</body>
+</html>"""
+
+private const val SEARCH_PAGE = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0B0F19">
+<title>乐享电视管家 · 搜索电视应用</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;padding:0;background:#0B0F19;color:#F5F7FB;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif}
+body{min-height:100vh;background:radial-gradient(800px 380px at 85% -10%,rgba(255,138,61,.22),rgba(11,15,25,0) 60%),#0B0F19}
+.wrap{max-width:560px;margin:0 auto;padding:22px 16px 40px}
+header{display:flex;align-items:center;gap:12px;margin-bottom:16px}
+.logo{width:46px;height:46px;border-radius:14px;background:linear-gradient(135deg,#FF8A3D,#D26316);display:flex;align-items:center;justify-content:center;flex:none}
+.logo svg{width:26px;height:26px;display:block}
+h1{font-size:19px;margin:0;font-weight:800;letter-spacing:.5px}
+h1 .tag{display:inline-block;margin-left:6px;padding:2px 9px;border-radius:999px;background:rgba(255,138,61,.16);color:#FFB06B;font-size:11px;font-weight:700;vertical-align:2px}
+.sub{margin:4px 0 0;font-size:12px;color:#8E9AB3}
+.card{background:linear-gradient(180deg,#171F30,#131A29);border:1px solid #26314B;border-radius:20px;padding:16px;margin-bottom:14px}
+.hint{font-size:12.5px;line-height:1.6;color:#B9C2D6;margin:0 0 14px}
+.row{display:flex;gap:9px}
+input[type=search]{flex:1;min-width:0;height:46px;border-radius:13px;border:1.5px solid #3A4766;background:#0F1524;color:#F5F7FB;font-size:16px;padding:0 14px;outline:none}
+input[type=search]:focus{border-color:#FF8A3D}
+.go{height:46px;padding:0 20px;border:none;border-radius:13px;background:linear-gradient(135deg,#FF8A3D,#E86A1E);color:#fff;font-size:15px;font-weight:800;cursor:pointer;flex:none}
+.go:disabled{opacity:.5}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+.chip{padding:7px 14px;border-radius:999px;border:1px solid #2E3A56;background:rgba(255,255,255,.04);color:#C8D1E4;font-size:13px;cursor:pointer}
+.chip:active{border-color:#FF8A3D;color:#FFB06B}
+.msg{display:none;margin-top:12px;padding:10px 12px;border-radius:12px;font-size:13px;line-height:1.5}
+.msg.on{display:block}
+.msg.ok{background:rgba(61,220,151,.11);border:1px solid rgba(61,220,151,.32);color:#8FF0C6}
+.msg.err{background:rgba(255,107,107,.11);border:1px solid rgba(255,107,107,.32);color:#FFB3B3}
+footer{text-align:center;font-size:11px;color:#5F6B85;margin-top:8px;line-height:1.7}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.5" cy="10.5" r="6"/><path d="M15.2 15.2L20 20"/></svg></div>
+    <div><h1>搜索电视应用<span class="tag">GitHub 商城</span></h1><p class="sub" id="tvline">正在连接电视…</p></div>
+  </header>
+  <div class="card">
+    <p class="hint">输入中文或英文关键词，电视会在 GitHub 的 Android TV 开源应用里搜索，并找出带 APK、能直接装到电视的项目。发送后看电视屏幕即可。</p>
+    <div class="row">
+      <input type="search" id="q" placeholder="例如：桌面、影视、直播、IPTV…" autocomplete="off">
+      <button class="go" id="go">搜索</button>
+    </div>
+    <div class="chips" id="chips"></div>
+    <div class="msg" id="msg"></div>
+  </div>
+  <footer>确保手机与电视在同一 Wi-Fi · 发送后电视自动开始搜索</footer>
+</div>
+<script>
+var HOT=['桌面','影视','直播','IPTV','播放器','清理','浏览器','YouTube','网盘','遥控器'];
+var chips=document.getElementById('chips');
+var input=document.getElementById('q');
+var go=document.getElementById('go');
+var msg=document.getElementById('msg');
+var line=document.getElementById('tvline');
+HOT.forEach(function(w){var b=document.createElement('button');b.className='chip';b.textContent=w;b.onclick=function(){input.value=w;send(w);};chips.appendChild(b);});
+function show(text,ok){msg.className='msg on '+(ok?'ok':'err');msg.textContent=text;}
+function send(q){
+  q=(q||'').trim();
+  if(!q){show('请先输入关键词',false);return;}
+  go.disabled=true;
+  fetch('/api/search?q='+encodeURIComponent(q))
+    .then(function(r){return r.json();})
+    .then(function(d){if(d.ok){show('已发送「'+q+'」到电视，请看电视屏幕',true);}else{show(d.message||'发送失败',false);}})
+    .catch(function(){show('连接电视失败，请确认在同一 Wi-Fi',false);})
+    .finally(function(){go.disabled=false;});
+}
+go.onclick=function(){send(input.value);};
+input.addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();send(input.value);}});
+fetch('/api/ping').then(function(r){return r.json();}).then(function(d){line.textContent='已连接电视 · 端口 '+d.port;}).catch(function(){line.textContent='未连接电视';});
+input.focus();
 </script>
 </body>
 </html>"""

@@ -46,7 +46,7 @@ private val tabs = listOf(
     Tab("应用", Glyph.Grid),
     Tab("桌面", Glyph.Monitor),
     Tab("推送", Glyph.Upload),
-    Tab("商店", Glyph.Git),
+    Tab("商城", Glyph.Git),
 )
 
 @Composable
@@ -75,6 +75,7 @@ fun TvApp(state: TvState) {
     // Per-tab lazy loading and server lifetime. The upload server only runs while the push page is open.
     LaunchedEffect(state.tab) {
         if (lastTab == 4 && state.tab != 4) state.stopPushServer()
+        if (lastTab == 5 && state.tab != 5) state.stopMarketInput()
         lastTab = state.tab
         when (state.tab) {
             1 -> {
@@ -84,7 +85,7 @@ fun TvApp(state: TvState) {
             2 -> state.loadApps()
             3 -> state.loadLaunchers(force = true)
             4 -> state.startPushServer()
-            5 -> state.fetchStore()
+            5 -> state.loadMarket()
         }
     }
 

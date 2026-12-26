@@ -29,6 +29,8 @@ class UploadServer(
     private val onUploadReceived: (kind: String, name: String, file: File) -> String,
     private val onUploadError: (kind: String, name: String, message: String) -> Unit,
     private val onBusyChanged: (Boolean) -> Unit = {},
+    private val searchPageHtml: (() -> String)? = null,
+    private val onSearch: (String) -> Unit = {},
 ) {
     @Volatile private var serverSocket: ServerSocket? = null
     @Volatile var port: Int = 0
@@ -113,6 +115,18 @@ class UploadServer(
         when {
             method == "GET" && (path == "/" || path == "/index.html") -> {
                 respond(output, 200, "text/html; charset=utf-8", pageHtml().toByteArray(Charsets.UTF_8))
+            }
+            method == "GET" && path == "/search" && searchPageHtml != null -> {
+                respond(output, 200, "text/html; charset=utf-8", searchPageHtml().toByteArray(Charsets.UTF_8))
+            }
+            method == "GET" && path == "/api/search" -> {
+                val q = query["q"].orEmpty().trim().take(80)
+                if (q.isEmpty()) {
+                    respondJson(output, 400, err("请输入搜索关键词"))
+                } else {
+                    onSearch(q)
+                    respondJson(output, 200, "{\"ok\":true,\"q\":${json(q)}}")
+                }
             }
             method == "GET" && path == "/api/status" -> {
                 respondJson(output, 200, statusJson())

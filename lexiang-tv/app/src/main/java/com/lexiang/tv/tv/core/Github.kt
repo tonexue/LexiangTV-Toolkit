@@ -456,6 +456,15 @@ object Github {
         val term = query.trim() + " android tv"
         val url = "https://api.github.com/search/repositories?q=" +
             URLEncoder.encode(term, "UTF-8") + "&sort=stars&per_page=8"
+        return searchRaw(url, picked, lastGoodId)
+    }
+
+    /**
+     * Raw JSON from any GitHub Search API URL, raced across every usable mirror. The market's
+     * weekly / stars / search lists all go through here so a blocked or rate-limited line simply
+     * loses the race instead of failing the whole page.
+     */
+    fun searchRaw(url: String, picked: String?, lastGoodId: String?): String {
         val text = firstOf(usable(picked, lastGoodId)
             .filter { "api:${it.id}" !in dead }
             .map { mirror ->
@@ -465,7 +474,7 @@ object Github {
                     value
                 }
             }, BUDGET_MS)
-        return text ?: throw TvException("搜索失败：所有线路都不通或被限流")
+        return text ?: throw TvException("读取 GitHub 列表失败：所有线路都不通或被限流")
     }
 
     /**

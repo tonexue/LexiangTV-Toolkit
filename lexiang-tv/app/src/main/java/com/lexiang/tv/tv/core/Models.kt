@@ -1,7 +1,9 @@
 package com.lexiang.tv.tv.core
 
 import androidx.compose.ui.graphics.ImageBitmap
+import java.text.SimpleDateFormat
 import java.util.Locale
+import java.util.TimeZone
 
 /** A failure whose message is written for the viewer, not for a log file. */
 class TvException(message: String) : Exception(message)
@@ -255,6 +257,48 @@ object StoreCatalog {
 
     val categories = StoreCategory.entries.toList()
 }
+
+// ---- live GitHub app market (weekly / stars / search) ----
+
+enum class MarketRank(val label: String, val hint: String) {
+    WEEKLY("本周热度", "近 7 天活跃 · 按 Star 与更新热度"),
+    STARS("按星排名", "GitHub 全时段 Star 总榜"),
+    SEARCH("搜索结果", "在 Android TV 开源项目中搜索"),
+}
+
+/** A live GitHub repository returned by the market's weekly / stars / search queries. */
+data class MarketRepo(
+    val repo: String,
+    val label: String,
+    val desc: String,
+    val stars: Int,
+    val forks: Int,
+    val updatedAt: String,
+    val createdAt: String,
+    val language: String?,
+    val topics: List<String>,
+    val iconUrl: String,
+    val heat: Int = 0,
+    val isNewThisWeek: Boolean = false,
+) {
+    val starText: String get() = when {
+        stars >= 1000 -> String.format(Locale.US, "%.1fk", stars / 1000.0)
+        else -> stars.toString()
+    }
+
+    /** Days since the last push, from ISO-8601 `updatedAt`. */
+    val daysAgo: Int get() = runCatching {
+        val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
+        val ms = System.currentTimeMillis() - fmt.parse(updatedAt).time
+        (ms / 86_400_000L).toInt().coerceAtLeast(0)
+    }.getOrDefault(999)
+}
+
+/** The best TV-compatible APK found in a repository's releases, plus its tag. */
+data class MarketApk(
+    val asset: ReleaseAsset,
+    val tag: String,
+)
 
 /** The self-update offered by the project's GitHub release (TV asset only). */
 data class AppUpdate(

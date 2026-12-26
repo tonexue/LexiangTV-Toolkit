@@ -66,7 +66,7 @@ fun HomeScreen(state: TvState, onAbout: () -> Unit) {
                 Tool("应用管理", "打开 · 卸载 · 应用详情", Glyph.Grid, Tv.blue),
                 Tool("推送中心", "手机扫码上传安装包 / 壁纸", Glyph.Upload, Tv.violet),
                 Tool("桌面管理", "默认桌面 · 在线桌面库", Glyph.Monitor, Tv.amberSoft),
-                Tool("应用商店", "GitHub 热门 TV 应用 · 多通道安装", Glyph.Git, Tv.mint),
+                Tool("应用商城", "本周热度 · 按星排名 · 中文搜索安装", Glyph.Git, Tv.mint),
             )
             for (row in 0 until 2) {
                 Row(
@@ -86,7 +86,7 @@ fun HomeScreen(state: TvState, onAbout: () -> Unit) {
                                 "应用管理" -> state.tab = 2
                                 "推送中心" -> state.tab = 4
                                 "桌面管理" -> state.tab = 3
-                                "应用商店" -> state.tab = 5
+                                "应用商城" -> state.tab = 5
                             }
                         }
                     }
