@@ -1,18 +1,29 @@
 package com.lexiang.tv.tv.core
 
 import android.content.ClipData
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * Installs an APK that is already sitting on the TV (received from the phone, or downloaded from
  * GitHub). Uses the system package installer so the owner confirms with the remote once; this is
  * the only route that works on stock TVs without root or device-owner provisioning.
+ *
+ * TV firmwares differ a lot in how they accept an APK intent: some reject `content://` URIs from
+ * FileProvider, some installers don't carry CATEGORY_DEFAULT so `resolveActivity` returns null even
+ * though `startActivity` works, and some need an explicit component name. We therefore try several
+ * URI/action/component combinations on the main thread instead of pre-gating on `resolveActivity`.
  */
 object ApkInstaller {
 
@@ -65,29 +76,91 @@ object ApkInstaller {
     }.getOrElse { "打不开安装权限页面：${it.message.orEmpty()}" }
 
     /**
+     * Copies the APK to a world-readable public path. Many TV system installers only accept a
+     * `file://` path under /sdcard and refuse a `content://` URI coming from the app's cache.
+     */
+    fun publicCopy(context: Context, file: File): File? {
+        val dirs = listOfNotNull(
+            File(Environment.getExternalStorageDirectory(), "Download"),
+            context.getExternalFilesDir(null),
+        )
+        for (dir in dirs) {
+            val target = runCatching {
+                if (!dir.exists()) dir.mkdirs()
+                val out = File(dir, "lx-${file.name}")
+                file.copyTo(out, overwrite = true)
+                out.setReadable(true, false)
+                out
+            }.getOrNull() ?: continue
+            if (target.isFile && target.length() == file.length()) return target
+        }
+        return null
+    }
+
+    /**
      * Launches the system installer for [file]. Returns "" when the installer opened, otherwise a
-     * sentence explaining why it could not.
+     * sentence explaining why it could not (and where to find the APK for manual install).
      */
     fun install(context: Context, file: File): String {
         if (!looksLikeApk(file)) return "这个文件不是完整的 APK（${fmtBytes(file.length())}），可能还没传完"
-        val uri = runCatching {
-            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        }.getOrElse { return "安装包路径不可用：${it.message.orEmpty()}" }
 
-        fun intentFor(action: String) = Intent(action)
+        val public = publicCopy(context, file)
+        val uris = buildList<Pair<Uri, Boolean>> {
+            runCatching { FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file) }
+                .getOrNull()?.let { add(it to true) }
+            public?.let { add(Uri.fromFile(it) to false) }
+        }
+        if (uris.isEmpty()) return "安装包路径不可用，请重试"
+
+        fun base(action: String, uri: Uri): Intent = Intent(action)
             .setDataAndType(uri, "application/vnd.android.package-archive")
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
             .putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, false)
             .also { it.clipData = ClipData.newRawUri("apk", uri) }
 
-        val pm = context.packageManager
-        for (action in listOf(Intent.ACTION_VIEW, Intent.ACTION_INSTALL_PACKAGE)) {
-            val intent = intentFor(action)
-            if (runCatching { intent.resolveActivity(pm) }.getOrNull() == null) continue
-            val opened = runCatching { context.startActivity(intent) }.isSuccess
-            if (opened) return ""
+        val intents = buildList<Intent> {
+            // content:// first (FileProvider), then file:// public path — different TVs accept different ones.
+            for ((uri, _) in uris) {
+                add(base(Intent.ACTION_VIEW, uri))
+                add(base(Intent.ACTION_INSTALL_PACKAGE, uri))
+            }
+            // Explicit component fallback for firmwares whose installer lacks CATEGORY_DEFAULT.
+            for ((uri, _) in uris) {
+                for (component in listOf(
+                    ComponentName("com.android.packageinstaller", "com.android.packageinstaller.PackageInstallerActivity"),
+                    ComponentName("com.google.android.packageinstaller", "com.android.packageinstaller.PackageInstallerActivity"),
+                )) {
+                    add(base(Intent.ACTION_VIEW, uri).setComponent(component))
+                }
+            }
         }
-        return "电视上没有可用的系统安装器，请检查系统设置"
+
+        // startActivity must run on the main thread; callers may be on Dispatchers.IO.
+        val opened = runOnMain {
+            var ok = false
+            for (intent in intents) {
+                if (runCatching { context.startActivity(intent) }.isSuccess) {
+                    ok = true
+                    break
+                }
+            }
+            ok
+        }
+        val hint = public?.absolutePath?.let { "；如未弹出，可用电视文件管理器打开 $it" }.orEmpty()
+        return if (opened) "" else "电视上没有可用的系统安装器$hint"
+    }
+
+    /** Runs [block] on the main thread and waits for its result, from any caller thread. */
+    private fun runOnMain(block: () -> Boolean): Boolean {
+        if (Looper.myLooper() == Looper.getMainLooper()) return runCatching(block).getOrDefault(false)
+        val latch = CountDownLatch(1)
+        var result = false
+        Handler(Looper.getMainLooper()).post {
+            result = runCatching(block).getOrDefault(false)
+            latch.countDown()
+        }
+        latch.await(10, TimeUnit.SECONDS)
+        return result
     }
 
     fun installedVersion(context: Context, pkg: String): String? = runCatching {

@@ -135,7 +135,7 @@ fun TvApp(state: TvState) {
         // Toast
         state.toast?.let { text ->
             LaunchedEffect(text) {
-                delay(2600)
+                delay(4200)
                 if (state.toast == text) state.toast = null
             }
             Box(Modifier.fillMaxSize().padding(bottom = 18.dp), contentAlignment = Alignment.BottomCenter) {
@@ -145,7 +145,7 @@ fun TvApp(state: TvState) {
                         .border(1.dp, Tv.amber.copy(alpha = 0.45f), RoundedCornerShape(50))
                         .padding(horizontal = 18.dp, vertical = 10.dp),
                 ) {
-                    Label(text, size = 13.sp, color = Tv.text, weight = FontWeight.Medium, maxLines = 2)
+                    Label(text, size = 13.sp, color = Tv.text, weight = FontWeight.Medium, maxLines = 3)
                 }
             }
         }

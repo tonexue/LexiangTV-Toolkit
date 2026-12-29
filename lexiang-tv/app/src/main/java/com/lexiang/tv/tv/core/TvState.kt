@@ -143,6 +143,8 @@ class TvState(private val app: Application) {
         var needsPermission: Boolean = false,
     )
     private var pending: Pending? = null
+    /** Market install waiting for "安装未知应用" permission; resumed automatically on return. */
+    private var pendingPermissionAction: (() -> Unit)? = null
 
     // ---- self update ----
     var update by mutableStateOf<AppUpdate?>(null); private set
@@ -237,6 +239,13 @@ class TvState(private val app: Application) {
     fun onResume() {
         refreshStats()
         fileAccess = SysOps.hasFileAccess(app)
+        // A market install paused for "安装未知应用" permission: continue as soon as it is granted.
+        pendingPermissionAction?.let { resume ->
+            if (ApkInstaller.canInstall(app)) {
+                pendingPermissionAction = null
+                resume()
+            }
+        }
         // The LAN address may have changed while we were in settings; keep the QR code honest.
         if (isServerRunning) {
             val ip = NetUtil.localIp()
@@ -732,20 +741,7 @@ class TvState(private val app: Application) {
                     updateOnline(item.id) { it.copy(working = false, failed = true, detail = "下载不完整，请重试") }
                     return@launch
                 }
-                if (!ApkInstaller.canInstall(app)) {
-                    updateOnline(item.id) { it.copy(working = false, failed = true, detail = "请先允许本应用安装应用，返回后再点一次") }
-                    say(ApkInstaller.openInstallPermission(app))
-                    return@launch
-                }
-                updateOnline(item.id) { it.copy(working = true, detail = "正在打开系统安装器…", progress = 1f) }
-                val err = withContext(io) { ApkInstaller.install(app, dest) }
-                if (err.isNotEmpty()) {
-                    updateOnline(item.id) { it.copy(working = false, failed = true, detail = err) }
-                } else {
-                    updateOnline(item.id) { it.copy(working = false, done = true, progress = 1f, detail = "已打开安装器，请在电视上用遥控器确认安装") }
-                    say("请在电视上确认安装 ${item.label}")
-                    log("打开安装器：${item.label} ${release.tag}")
-                }
+                openMarketInstaller(item.label, dest, { s -> updateOnline(item.id) { s } })
             } catch (e: Exception) {
                 updateOnline(item.id) { it.copy(working = false, failed = true, detail = e.message ?: "安装失败") }
             }
@@ -869,20 +865,7 @@ class TvState(private val app: Application) {
                     updateStore(item.id) { it.copy(working = false, failed = true, detail = "下载不完整，请重试") }
                     return@launch
                 }
-                if (!ApkInstaller.canInstall(app)) {
-                    updateStore(item.id) { it.copy(working = false, failed = true, detail = "请先允许本应用安装应用，返回后再点一次") }
-                    say(ApkInstaller.openInstallPermission(app))
-                    return@launch
-                }
-                updateStore(item.id) { it.copy(working = true, detail = "正在打开系统安装器…", progress = 1f) }
-                val err = withContext(io) { ApkInstaller.install(app, dest) }
-                if (err.isNotEmpty()) {
-                    updateStore(item.id) { it.copy(working = false, failed = true, detail = err) }
-                } else {
-                    updateStore(item.id) { it.copy(working = false, done = true, progress = 1f, detail = "已打开安装器，请在电视上用遥控器确认安装") }
-                    say("请在电视上确认安装 ${item.label}")
-                    log("打开安装器：${item.label} ${release.tag}（线路：${storeMirror}）")
-                }
+                openMarketInstaller(item.label, dest, { s -> updateStore(item.id) { s } }, storeMirror)
             } catch (e: Exception) {
                 updateStore(item.id) { it.copy(working = false, failed = true, detail = e.message ?: "安装失败") }
             }
@@ -1025,6 +1008,39 @@ class TvState(private val app: Application) {
         marketStates = marketStates + (repo to block(marketStates[repo] ?: OnlineInstallState()))
     }
 
+    /**
+     * Shared final step of all three market install flows: check the "安装未知应用" permission,
+     * remember the install so it auto-resumes when the user comes back from settings, and hand the
+     * downloaded APK to the TV's own installer with clear feedback. The installer itself is opened
+     * on the main thread by [ApkInstaller.install], so callers can safely run this from IO.
+     */
+    private suspend fun openMarketInstaller(
+        label: String,
+        dest: File,
+        setState: (OnlineInstallState) -> Unit,
+        mirror: String? = null,
+    ) {
+        if (!ApkInstaller.canInstall(app)) {
+            setState(OnlineInstallState(working = false, failed = true, detail = "请先允许本应用安装应用，返回后会自动继续安装"))
+            pendingPermissionAction = { scope.launch { openMarketInstaller(label, dest, setState, mirror) } }
+            say(ApkInstaller.openInstallPermission(app))
+            log("等待安装权限：$label")
+            return
+        }
+        setState(OnlineInstallState(working = true, detail = "正在打开系统安装器…", progress = 1f))
+        val err = withContext(io) { ApkInstaller.install(app, dest) }
+        if (err.isNotEmpty()) {
+            if (err.contains("不是完整的 APK")) runCatching { dest.delete() }
+            setState(OnlineInstallState(working = false, failed = true, detail = err))
+            say(err)
+            log("打开安装器失败：$label $err")
+        } else {
+            setState(OnlineInstallState(working = false, done = true, progress = 1f, detail = "已打开安装器，请在电视上用遥控器确认安装"))
+            say("请在电视上确认安装「$label」")
+            log("打开安装器：$label${if (mirror != null) "（线路：$mirror）" else ""}")
+        }
+    }
+
     fun installMarket(item: MarketRepo) {
         if (marketStates[item.repo]?.working == true) return
         updateMarketState(item.repo) { OnlineInstallState(working = true, detail = "正在检查可安装版本…") }
@@ -1060,20 +1076,7 @@ class TvState(private val app: Application) {
                     updateMarketState(item.repo) { it.copy(working = false, failed = true, detail = "下载不完整，请重试") }
                     return@launch
                 }
-                if (!ApkInstaller.canInstall(app)) {
-                    updateMarketState(item.repo) { it.copy(working = false, failed = true, detail = "请先允许本应用安装应用，返回后再点一次") }
-                    say(ApkInstaller.openInstallPermission(app))
-                    return@launch
-                }
-                updateMarketState(item.repo) { it.copy(working = true, detail = "正在打开系统安装器…", progress = 1f) }
-                val err = withContext(io) { ApkInstaller.install(app, dest) }
-                if (err.isNotEmpty()) {
-                    updateMarketState(item.repo) { it.copy(working = false, failed = true, detail = err) }
-                } else {
-                    updateMarketState(item.repo) { it.copy(working = false, done = true, progress = 1f, detail = "已打开安装器，请在电视上用遥控器确认安装") }
-                    say("请在电视上确认安装 ${item.label}")
-                    log("打开安装器：${item.label} ${apk.tag}（线路：${marketMirror}）")
-                }
+                openMarketInstaller(item.label, dest, { s -> updateMarketState(item.repo) { s } }, marketMirror)
             } catch (e: Exception) {
                 updateMarketState(item.repo) { it.copy(working = false, failed = true, detail = e.message ?: "安装失败") }
             }

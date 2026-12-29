@@ -484,7 +484,7 @@ private fun BoxScope.DpadKey(alignment: Alignment, onClick: () -> Unit) {
 fun ToastHost(text: String?, onDone: () -> Unit) {
     LaunchedEffect(text) {
         if (text != null) {
-            delay(2800)
+            delay(4200)
             onDone()
         }
     }
