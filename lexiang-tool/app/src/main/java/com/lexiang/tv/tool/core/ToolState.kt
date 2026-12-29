@@ -1,9 +1,7 @@
 package com.lexiang.tv.tool.core
 
 import com.lexiang.tv.tool.BuildConfig
-import android.content.ClipData
 import android.content.Context
-import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Handler
@@ -14,7 +12,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.core.content.FileProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -47,6 +44,8 @@ class ToolState(private val app: Context) {
     private var guardJob: Job? = null
     private var installedTarget: DesktopTarget? = null
     private var updateChecked = false
+    /** Install paused while the owner grants "安装未知应用"; resumes automatically on return. */
+    private var pendingPermissionAction: (() -> Unit)? = null
 
     var tab by mutableStateOf(0)
     var session by mutableStateOf<Session?>(null); private set
@@ -734,9 +733,10 @@ class ToolState(private val app: Context) {
 
     /**
      * Opens the system installer for the downloaded update. Since API 26 this requires
-     * REQUEST_INSTALL_PACKAGES (declared in the manifest) — without it the installer silently
-     * refuses the request and the button looks dead. We also mirror the URI into clipData and
-     * fall back to ACTION_INSTALL_PACKAGE, because some vendor installers only read one of them.
+     * REQUEST_INSTALL_PACKAGES (declared in the manifest) — without "安装未知应用" the installer
+     * silently refuses the request and the button looks dead. [PhoneInstaller] tries several
+     * URI/action/component combinations on the main thread (no `resolveActivity` gate) and mirrors
+     * the APK to a public Download path, so the owner always gets a clear prompt or a fallback path.
      */
     fun installUpdate() {
         val u = update ?: run { say("还没有可安装的新版本"); return }
@@ -746,31 +746,33 @@ class ToolState(private val app: Context) {
             say("更新包不完整，请重新下载")
             return
         }
-        val result = runCatching {
-            val uri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
-            fun intentFor(action: String) = Intent(action)
-                .setDataAndType(uri, "application/vnd.android.package-archive")
-                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-                .putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, false)
-                .also { it.clipData = ClipData.newRawUri("update", uri) }
-
-            for (action in listOf(Intent.ACTION_VIEW, Intent.ACTION_INSTALL_PACKAGE)) {
-                val intent = intentFor(action)
-                if (intent.resolveActivity(app.packageManager) == null) continue
-                try {
-                    app.startActivity(intent)
-                    return@runCatching true
-                } catch (e: Exception) {
-                    log("安装器启动失败($action): ${e.message.orEmpty()}")
-                }
-            }
-            false
+        if (!PhoneInstaller.canInstall(app)) {
+            pendingPermissionAction = { installUpdate() }
+            say(PhoneInstaller.openInstallPermission(app))
+            log("等待安装权限：${u.version}")
+            return
         }
-        if (result.getOrNull() == true) {
+        val err = PhoneInstaller.install(app, file)
+        if (err.isEmpty()) {
             say("已打开安装器，请按提示完成升级")
+            log("打开安装器：${u.version}")
         } else {
-            log("打开安装器失败: ${result.exceptionOrNull()?.message.orEmpty()}")
-            say("打不开系统安装器，请在系统设置里允许本应用「安装未知应用」后重试")
+            if (err.contains("不是完整的 APK")) {
+                runCatching { file.delete() }
+                updateReady = false
+            }
+            log("打开安装器失败：${u.version} $err")
+            say(err)
+        }
+    }
+
+    /** Called from MainActivity.onResume: finish an install that was paused for permission. */
+    fun onResume() {
+        pendingPermissionAction?.let { resume ->
+            if (PhoneInstaller.canInstall(app)) {
+                pendingPermissionAction = null
+                resume()
+            }
         }
     }
 

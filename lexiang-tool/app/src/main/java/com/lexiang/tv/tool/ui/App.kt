@@ -1,5 +1,6 @@
 package com.lexiang.tv.tool.ui
 
+import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
@@ -38,6 +39,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -94,6 +97,16 @@ fun LexiangApp() {
     }
 
     DisposableEffect(Unit) { onDispose { state.disconnect() } }
+
+    // Resume an install that was paused while the owner granted "安装未知应用".
+    val activity = context as? ComponentActivity
+    DisposableEffect(activity, state) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) state.onResume()
+        }
+        activity?.lifecycle?.addObserver(observer)
+        onDispose { activity?.lifecycle?.removeObserver(observer) }
+    }
 
     Box(Modifier.fillMaxSize().background(Ink.bg)) {
         // Soft ambient glow behind the content.
