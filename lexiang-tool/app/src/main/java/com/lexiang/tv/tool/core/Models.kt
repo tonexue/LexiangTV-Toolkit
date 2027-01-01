@@ -293,6 +293,31 @@ enum class MarketRank(val label: String, val hint: String) {
     SEARCH("搜索结果", "在 Android TV 开源项目中搜索"),
 }
 
+/** Coarse shelf category derived from a repo's topics + wording, similar to TVBee's channels. */
+enum class MarketCategory(val label: String) {
+    ALL("全部"), LAUNCHER("桌面"), LIVE("直播"), PLAYER("播放器"), VIDEO("影音"), GAME("游戏"), TOOL("工具"), OTHER("其他");
+
+    companion object {
+        /** Filter chips, in display order. */
+        val filters: List<MarketCategory> get() = listOf(ALL, LAUNCHER, LIVE, PLAYER, VIDEO, GAME, TOOL, OTHER)
+
+        fun of(item: MarketRepo): MarketCategory {
+            val topics = item.topics.joinToString(" ").lowercase()
+            val text = (item.label + " " + item.desc).lowercase()
+            fun has(vararg keys: String) = keys.any { topics.contains(it) || text.contains(it) }
+            return when {
+                has("launcher", "桌面", "home screen", "homescreen", "leanback launcher") -> LAUNCHER
+                has("iptv", "直播", "live tv", "livetv", "tvbox", "m3u", "电视直播") -> LIVE
+                has("player", "播放器", "vlc", "mpv", "kodi", "exoplayer", "media player") -> PLAYER
+                has("video", "movie", "film", "影音", "影视", "影院", "jellyfin", "emby", "plex", "bilibili", "youtube") -> VIDEO
+                has("game", "游戏", "emulator", "模拟器", "retro", "arcade", "moonlight") -> GAME
+                has("tool", "工具", "clean", "清理", "file manager", "文件管理", "browser", "浏览器", "remote", "遥控", "backup", "备份", "download", "下载", "screenshot", "截图") -> TOOL
+                else -> OTHER
+            }
+        }
+    }
+}
+
 /** A live GitHub repository returned by the market's weekly / stars / search queries. */
 data class MarketRepo(
     val repo: String,
@@ -307,10 +332,19 @@ data class MarketRepo(
     val iconUrl: String,
     val heat: Int = 0,
     val isNewThisWeek: Boolean = false,
+    val openIssues: Int = 0,
+    val license: String? = null,
+    val defaultBranch: String = "",
+    val homepage: String = "",
 ) {
     val starText: String get() = when {
         stars >= 1000 -> String.format(Locale.US, "%.1fk", stars / 1000.0)
         else -> stars.toString()
+    }
+
+    val forkText: String get() = when {
+        forks >= 1000 -> String.format(Locale.US, "%.1fk", forks / 1000.0)
+        else -> forks.toString()
     }
 
     /** Days since the last push, from ISO-8601 `updatedAt`. */
@@ -320,6 +354,15 @@ data class MarketRepo(
         val ms = System.currentTimeMillis() - parsed
         (ms / 86_400_000L).toInt().coerceAtLeast(0)
     }.getOrDefault(999)
+
+    val updatedText: String get() = when {
+        daysAgo <= 0 -> "今天更新"
+        daysAgo < 30 -> "${daysAgo} 天前更新"
+        daysAgo < 365 -> "${daysAgo / 30} 个月前更新"
+        else -> "${daysAgo / 365} 年前更新"
+    }
+
+    val category: MarketCategory get() = MarketCategory.of(this)
 }
 
 /** The best TV-compatible APK found in a repository's releases, plus its tag. */
@@ -327,3 +370,29 @@ data class MarketApk(
     val asset: ReleaseAsset,
     val tag: String,
 )
+
+/** What the market last installed for a repo, so its card can show 已安装 / 可更新. */
+data class MarketInstalled(val repo: String, val pkg: String, val tag: String) {
+    companion object {
+        fun encode(v: MarketInstalled): String = "${v.repo}|${v.pkg}|${v.tag}"
+
+        fun decode(raw: String?): MarketInstalled? {
+            val parts = raw?.split('|', limit = 3) ?: return null
+            if (parts.size != 3 || parts[0].isBlank() || parts[1].isBlank()) return null
+            return MarketInstalled(parts[0], parts[1], parts[2])
+        }
+    }
+}
+
+/** True when [candidate] (e.g. v1.2.0) names a newer version than [installed] (e.g. 1.1.9). */
+fun newerTag(candidate: String, installed: String): Boolean {
+    val a = Regex("\\d+").findAll(candidate).map { it.value.toIntOrNull() ?: 0 }.toList()
+    val b = Regex("\\d+").findAll(installed).map { it.value.toIntOrNull() ?: 0 }.toList()
+    if (a.isEmpty() || b.isEmpty()) return false
+    for (i in 0 until maxOf(a.size, b.size)) {
+        val x = a.getOrElse(i) { 0 }
+        val y = b.getOrElse(i) { 0 }
+        if (x != y) return x > y
+    }
+    return false
+}

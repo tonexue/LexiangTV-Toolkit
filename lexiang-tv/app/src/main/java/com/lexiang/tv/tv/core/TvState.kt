@@ -106,6 +106,12 @@ class TvState(private val app: Application) {
     var marketIcons by mutableStateOf<Map<String, ImageBitmap>>(emptyMap()); private set
     var marketStates by mutableStateOf<Map<String, OnlineInstallState>>(emptyMap()); private set
     var marketOnlyInstallable by mutableStateOf(false)
+    var marketCategory by mutableStateOf(MarketCategory.ALL)
+    var marketInstalledOnly by mutableStateOf(false); private set
+    /** repo -> last installed pkg/tag, persisted so cards can show 已安装 / 可更新. */
+    var marketInstalled by mutableStateOf(loadMarketInstalled()); private set
+    /** repo -> whether the recorded package is still present on the TV (checked via PackageManager). */
+    var marketInstalledNow by mutableStateOf<Map<String, Boolean>>(emptyMap()); private set
     var marketInputUrl by mutableStateOf<String?>(null); private set
     var marketInputQr by mutableStateOf<ImageBitmap?>(null); private set
     var marketMirror by mutableStateOf<String?>(null); private set
@@ -211,6 +217,7 @@ class TvState(private val app: Application) {
         refreshStats()
         fileAccess = SysOps.hasFileAccess(app)
         loadLastWallpaperPreview()
+        refreshMarketInstalled()
     }
 
     private fun loadLastWallpaperPreview() {
@@ -246,6 +253,8 @@ class TvState(private val app: Application) {
                 resume()
             }
         }
+        // The user may have just confirmed an install in the system installer: re-check 已安装 state.
+        refreshMarketInstalled()
         // The LAN address may have changed while we were in settings; keep the QR code honest.
         if (isServerRunning) {
             val ip = NetUtil.localIp()
@@ -875,10 +884,82 @@ class TvState(private val app: Application) {
     // ---- live GitHub app market (weekly / stars / search) ----
 
     fun selectMarketRank(rank: MarketRank) {
+        marketInstalledOnly = false
         if (marketRank == rank) return
         marketRank = rank
         loadMarket()
     }
+
+    fun selectMarketCategory(category: MarketCategory) {
+        marketCategory = category
+    }
+
+    /** Switches to the 已安装 shelf and re-checks which recorded packages are still on the TV. */
+    fun selectMarketInstalled() {
+        marketInstalledOnly = true
+        refreshMarketInstalled()
+        if (weeklyCache == null && starsCache == null && marketRepos.isEmpty() && !marketLoading) {
+            loadMarket()
+        } else {
+            probeMarketApks(installedMarketRepos())
+            loadMarketIcons(installedMarketRepos())
+        }
+    }
+
+    private fun loadMarketInstalled(): Map<String, MarketInstalled> {
+        val out = mutableMapOf<String, MarketInstalled>()
+        for ((key, value) in prefs.all) {
+            if (!key.startsWith("market.installed.") || value !is String) continue
+            MarketInstalled.decode(value)?.let { out[it.repo] = it }
+        }
+        return out
+    }
+
+    /** Re-checks the recorded packages against the TV's PackageManager. */
+    fun refreshMarketInstalled() {
+        val records = marketInstalled
+        if (records.isEmpty()) {
+            marketInstalledNow = emptyMap()
+            return
+        }
+        scope.launch(io) {
+            val pm = app.packageManager
+            val now = records.mapValues { (_, v) -> runCatching { pm.getPackageInfo(v.pkg, 0) }.isSuccess }
+            main.post { marketInstalledNow = now }
+        }
+    }
+
+    /** Remembers what was just installed so the card flips to 已安装 (or 可更新) immediately. */
+    private fun recordMarketInstalled(repo: String, tag: String, file: File) {
+        val pkg = ApkInstaller.meta(app, file).pkg ?: return
+        val record = MarketInstalled(repo, pkg, tag)
+        val key = "market.installed." + repo.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        prefs.edit().putString(key, MarketInstalled.encode(record)).apply()
+        main.post { marketInstalled = marketInstalled + (repo to record) }
+        refreshMarketInstalled()
+    }
+
+    fun isMarketInstalled(repo: String): Boolean = marketInstalledNow[repo] == true
+
+    /** Installed on the TV and a newer release tag is available than the one we installed. */
+    fun marketHasUpdate(repo: String): Boolean {
+        if (!isMarketInstalled(repo)) return false
+        val installed = marketInstalled[repo]?.tag ?: return false
+        val latest = marketApks[repo]?.tag ?: return false
+        return newerTag(latest, installed)
+    }
+
+    /** All installed market apps, pulled from whichever ranking caches are already loaded. */
+    fun installedMarketRepos(): List<MarketRepo> {
+        val pool = buildList {
+            addAll(marketRepos)
+            weeklyCache?.let { addAll(it) }
+            starsCache?.let { addAll(it) }
+        }.distinctBy { it.repo }
+        return pool.filter { isMarketInstalled(it.repo) }
+    }
+
+    fun marketUpdatableCount(): Int = marketInstalled.keys.count { marketHasUpdate(it) }
 
     /** Called by the phone QR search page; switches to the search tab and loads results. */
     fun submitMarketQuery(query: String) {
@@ -1000,8 +1081,10 @@ class TvState(private val app: Application) {
     }
 
     fun visibleMarketRepos(): List<MarketRepo> {
+        if (marketInstalledOnly) return installedMarketRepos()
         val base = marketRepos
-        return if (marketOnlyInstallable) base.filter { marketApks[it.repo] != null } else base
+        val byCategory = if (marketCategory == MarketCategory.ALL) base else base.filter { it.category == marketCategory }
+        return if (marketOnlyInstallable) byCategory.filter { marketApks[it.repo] != null } else byCategory
     }
 
     private fun updateMarketState(repo: String, block: (OnlineInstallState) -> OnlineInstallState) {
@@ -1019,13 +1102,13 @@ class TvState(private val app: Application) {
         dest: File,
         setState: (OnlineInstallState) -> Unit,
         mirror: String? = null,
-    ) {
+    ): Boolean {
         if (!ApkInstaller.canInstall(app)) {
             setState(OnlineInstallState(working = false, failed = true, detail = "请先允许本应用安装应用，返回后会自动继续安装"))
             pendingPermissionAction = { scope.launch { openMarketInstaller(label, dest, setState, mirror) } }
             say(ApkInstaller.openInstallPermission(app))
             log("等待安装权限：$label")
-            return
+            return false
         }
         setState(OnlineInstallState(working = true, detail = "正在打开系统安装器…", progress = 1f))
         val err = withContext(io) { ApkInstaller.install(app, dest) }
@@ -1034,11 +1117,12 @@ class TvState(private val app: Application) {
             setState(OnlineInstallState(working = false, failed = true, detail = err))
             say(err)
             log("打开安装器失败：$label $err")
-        } else {
-            setState(OnlineInstallState(working = false, done = true, progress = 1f, detail = "已打开安装器，请在电视上用遥控器确认安装"))
-            say("请在电视上确认安装「$label」")
-            log("打开安装器：$label${if (mirror != null) "（线路：$mirror）" else ""}")
+            return false
         }
+        setState(OnlineInstallState(working = false, done = true, progress = 1f, detail = "已打开安装器，请在电视上用遥控器确认安装"))
+        say("请在电视上确认安装「$label」")
+        log("打开安装器：$label${if (mirror != null) "（线路：$mirror）" else ""}")
+        return true
     }
 
     fun installMarket(item: MarketRepo) {
@@ -1054,7 +1138,9 @@ class TvState(private val app: Application) {
                     return@launch
                 }
                 val safe = item.repo.replace(Regex("[^A-Za-z0-9._-]"), "_")
-                val dest = File(app.cacheDir, "market-$safe.apk")
+                // Key the cached file by release tag so an update never reuses the old version's APK.
+                val tagSafe = apk.tag.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                val dest = File(app.cacheDir, "market-$safe-$tagSafe.apk")
                 if (!dest.isFile || dest.length() < 200_000) {
                     if (dest.exists()) dest.delete()
                     updateMarketState(item.repo) { OnlineInstallState(working = true, detail = "正在下载 ${apk.asset.name}", progress = 0f) }
@@ -1073,10 +1159,12 @@ class TvState(private val app: Application) {
                     marketMirror = winner.label
                 }
                 if (!dest.isFile || dest.length() < 200_000) {
+                    runCatching { dest.delete() }
                     updateMarketState(item.repo) { it.copy(working = false, failed = true, detail = "下载不完整，请重试") }
                     return@launch
                 }
-                openMarketInstaller(item.label, dest, { s -> updateMarketState(item.repo) { s } }, marketMirror)
+                val opened = openMarketInstaller(item.label, dest, { s -> updateMarketState(item.repo) { s } }, marketMirror)
+                if (opened) recordMarketInstalled(item.repo, apk.tag, dest)
             } catch (e: Exception) {
                 updateMarketState(item.repo) { it.copy(working = false, failed = true, detail = e.message ?: "安装失败") }
             }

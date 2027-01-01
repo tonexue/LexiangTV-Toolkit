@@ -97,6 +97,11 @@ object Market {
                 language = item.optString("language").ifBlank { null },
                 topics = topics,
                 iconUrl = "https://github.com/$owner.png",
+                openIssues = item.optInt("open_issues_count", 0),
+                license = item.optJSONObject("license")?.optString("spdx_id").orEmpty()
+                    .takeIf { it.isNotBlank() && it != "NOASSERTION" },
+                defaultBranch = item.optString("default_branch"),
+                homepage = item.optString("homepage"),
             )
         }
     }
