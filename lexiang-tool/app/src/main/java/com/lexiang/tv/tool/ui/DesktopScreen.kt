@@ -74,7 +74,12 @@ fun DesktopScreen(
                     Label("当前桌面", size = 10.sp, color = Color.White.copy(alpha = 0.85f))
                     Spacer(Modifier.height(4.dp))
                     Label(
-                        if (info != null && info.desktopInstalled) info.homeName else if (info != null) "原厂桌面" else "未连接电视",
+                        when {
+                            info == null -> "未连接电视"
+                            info.desktopInstalled -> info.homeName
+                            info.home.isBlank() && info.desktopPackages.isEmpty() -> "读取中…"
+                            else -> "原厂桌面"
+                        },
                         size = 17.sp,
                         weight = FontWeight.SemiBold,
                         color = Color.White,

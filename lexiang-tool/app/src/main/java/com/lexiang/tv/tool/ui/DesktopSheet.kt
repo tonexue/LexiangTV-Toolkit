@@ -28,6 +28,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lexiang.tv.tool.core.DesktopCatalog
 import com.lexiang.tv.tool.core.Mirrors
+import com.lexiang.tv.tool.core.TaskStage
 import com.lexiang.tv.tool.core.ToolState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
@@ -87,6 +88,7 @@ fun DesktopSheet(
 
             MirrorRow(state, scope)
             Spacer(Modifier.height(14.dp))
+            InstallTaskStrip(state)
 
             val specs = if (focus == "all") DesktopCatalog.specs else DesktopCatalog.specs.filter { it.id == focus }
             specs.forEach { spec ->
@@ -182,6 +184,51 @@ fun DesktopSheet(
             }
         }
     }
+}
+
+/**
+ * Live status for a desktop install that is running in the background while its sheet stays open:
+ * which app is installing, the current step and the progress bar. Hidden when idle or when the
+ * last task was something else, so the sheet still reads as a catalog when nothing is happening.
+ */
+@Composable
+internal fun InstallTaskStrip(state: ToolState) {
+    val task = state.task
+    if (task.stage == TaskStage.Idle || !task.title.startsWith("安装")) return
+    val tint = when (task.stage) {
+        TaskStage.Running -> Ink.amber
+        TaskStage.Done -> Ink.mint
+        else -> Ink.red
+    }
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (task.stage == TaskStage.Running) {
+                    Spinner(tint, 13.dp)
+                } else {
+                    GlyphIcon(if (task.stage == TaskStage.Done) Glyph.Check else Glyph.Warning, tint, 14.dp)
+                }
+                Spacer(Modifier.width(8.dp))
+                Label(
+                    task.title,
+                    size = 12.sp,
+                    weight = FontWeight.SemiBold,
+                    color = tint,
+                    maxLines = 1,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            if (task.detail.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Label(task.detail, size = 10.sp, color = Ink.dim, lineHeight = 14.sp)
+            }
+            if (task.stage == TaskStage.Running) {
+                Spacer(Modifier.height(7.dp))
+                UsageBar(task.progress, Ink.amber, height = 4.dp)
+            }
+        }
+    }
+    Spacer(Modifier.height(10.dp))
 }
 
 /** Which mirror to try first; the rest stay as automatic backups. */

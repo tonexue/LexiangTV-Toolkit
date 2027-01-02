@@ -20,7 +20,10 @@ import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** A failure worth showing to the owner, with a sentence rather than a stack trace. */
-class AdbException(message: String) : IOException(message)
+open class AdbException(message: String) : IOException(message)
+
+/** The TV accepted the connection but a command sat silent past its deadline. */
+class AdbTimeoutException(message: String) : AdbException(message)
 
 /**
  * Where the phone's ADB identity lives. The TV remembers the public key once its owner taps
@@ -67,6 +70,15 @@ class AdbClient(
     private val ops = Executors.newCachedThreadPool { r -> Thread(r, "lexiang-adb").apply { isDaemon = true } }
 
     /**
+     * adblib's open() bumps `lastLocalId` without synchronization. Two shell streams opened at the
+     * same moment (startup details, guard loop, progress refresh) could grab the same stream id and
+     * cross their replies; serialising just the open call keeps each stream's id unique.
+     */
+    private val openLock = Any()
+    private fun openStream(c: AdbConnection, destination: String): AdbStream =
+        synchronized(openLock) { c.open(destination) }
+
+    /**
      * adblib 1.3 gates every WRITE on `writeReady`, which it only re-arms on an ADB-layer OKAY.
      * Some TV firmwares answer the sync service with a WRTE payload instead, leaving the flag
      * false and blocking the second `stream.write()` forever. Re-arm it before each packet.
@@ -94,13 +106,16 @@ class AdbClient(
 
     /** Opens the transport and waits for the TV to accept the key (the dialog on its screen). */
     @Throws(AdbException::class)
-    fun connect(timeoutMs: Long = 90_000) {
+    fun connect(timeoutMs: Long = 90_000, onStage: (String) -> Unit = {}) {
         closeQuietly()
         val s = Socket()
         var c: AdbConnection? = null
         try {
             s.tcpNoDelay = true
-            s.connect(InetSocketAddress(host, port), 8000)
+            runCatching { s.keepAlive = true }
+            s.connect(InetSocketAddress(host, port), 3_000)
+            onStage(if (port == 5555) "正在验证调试授权（首次连接需在电视上点「允许」）"
+                else "正在验证调试授权（$host:$port，首次需在电视上点「允许」）")
             val created = AdbConnection.create(s, crypto)
             c = created
             // adblib sets connectAttempted only AFTER writing the CNXN packet. Publishing
@@ -116,10 +131,10 @@ class AdbClient(
             throw e
         } catch (e: java.net.SocketTimeoutException) {
             release(c, s)
-            throw AdbException("连接超时，请检查电视的网络调试是否已打开")
+            throw AdbException("连接超时，请确认电视已开机、亮屏，并且和手机在同一个 Wi-Fi")
         } catch (e: Exception) {
             release(c, s)
-            throw AdbException(friendly(e))
+            throw AdbException(friendly(e, port))
         }
     }
 
@@ -129,10 +144,16 @@ class AdbClient(
         runCatching { s.close() }
     }
 
-    /** Runs one shell command, reconnecting once if the transport was never fully ready. */
-    fun shell(command: String, timeoutMs: Long = 30_000): String = try {
-        shellOnce(command, timeoutMs)
+    /**
+     * Runs one shell command, reconnecting once if the transport was never fully ready.
+     * [keepConnectionOnTimeout] is for long TV-side operations such as `pm install`: a silent
+     * command then only fails that attempt instead of tearing down a perfectly healthy link.
+     */
+    fun shell(command: String, timeoutMs: Long = 30_000, keepConnectionOnTimeout: Boolean = false): String = try {
+        shellOnce(command, timeoutMs, keepConnectionOnTimeout)
     } catch (e: AdbException) {
+        // A timeout means the socket is still up but the command is stuck; surface it as-is.
+        if (e is AdbTimeoutException) throw e
         // adblib keeps an internal `connectAttempted` flag. If it is false (handshake aborted or
         // the socket died), open() throws IllegalStateException("connect() must be called first").
         // Never show that raw library text to the owner: rebuild the transport and retry once.
@@ -143,17 +164,18 @@ class AdbClient(
         if (!stale) throw e
         runCatching { connect(15_000) }
             .getOrElse { throw AdbException("与电视的连接已断开，请重新连接后重试") }
-        shellOnce(command, timeoutMs)
+        shellOnce(command, timeoutMs, keepConnectionOnTimeout)
     }
 
-    private fun shellOnce(command: String, timeoutMs: Long): String = timedValue(timeoutMs) {
+    private fun shellOnce(command: String, timeoutMs: Long, keepConnectionOnTimeout: Boolean): String =
+        timedValue(timeoutMs, invalidateOnTimeout = !keepConnectionOnTimeout) {
         val c = connection ?: throw AdbException("还没有连接电视")
         // Some firmwares leave the shell stream open after the command exits. Waiting for a close
         // then burns the whole timeout and looks like "the TV did not respond". Echo a unique
         // marker instead and stop as soon as it arrives.
         val marker = "__LX_DONE_${System.nanoTime()}__"
         val end = marker.toByteArray(Charsets.US_ASCII)
-        val stream = c.open("shell:$command; echo $marker")
+        val stream = openStream(c, "shell:$command; echo $marker")
         val out = ByteArrayOutputStream()
         try {
             while (true) {
@@ -272,7 +294,7 @@ class AdbClient(
     private fun stdinPush(local: File, remote: String, total: Long, onProgress: (Long, Long) -> Unit): Boolean {
         val c = connection ?: return false
         val stream = try {
-            c.open("shell:cat > '$remote' 2>/dev/null")
+            openStream(c, "shell:cat > '$remote' 2>/dev/null")
         } catch (e: Exception) {
             return false
         }
@@ -307,7 +329,7 @@ class AdbClient(
         // open() throws IllegalStateException when adblib's handshake flag is not set. Treat it
         // like any other rejected sync attempt so push() can reconnect and use the shell fallback.
         val stream = try {
-            c.open("sync:")
+            openStream(c, "sync:")
         } catch (e: Exception) {
             return false
         }
@@ -385,7 +407,7 @@ class AdbClient(
 
     private fun syncStat(c: AdbConnection, remote: String): Long {
         val stream = try {
-            c.open("sync:")
+            openStream(c, "sync:")
         } catch (e: Exception) {
             return -1
         }
@@ -431,16 +453,16 @@ class AdbClient(
         socket = null
     }
 
-    private fun timed(timeoutMs: Long, block: () -> Unit) = timedValue(timeoutMs, block)
+    private fun timed(timeoutMs: Long, block: () -> Unit) = timedValue(timeoutMs) { block() }
 
-    private fun <T> timedValue(timeoutMs: Long, block: () -> T): T {
+    private fun <T> timedValue(timeoutMs: Long, invalidateOnTimeout: Boolean = true, block: () -> T): T {
         val future = ops.submit(Callable { block() })
         return try {
             future.get(timeoutMs, TimeUnit.MILLISECONDS)
         } catch (e: TimeoutException) {
             future.cancel(true)
-            invalidate()
-            throw AdbException("电视没有及时回应（可能息屏或断网），请亮屏后重试")
+            if (invalidateOnTimeout) invalidate()
+            throw AdbTimeoutException("电视没有及时回应（可能息屏或断网），请亮屏后重试")
         } catch (e: ExecutionException) {
             val cause = e.cause
             if (cause is IOException) throw cause
@@ -451,12 +473,15 @@ class AdbClient(
         }
     }
 
-    private fun friendly(e: Exception): String {
+    private fun friendly(e: Exception, port: Int): String {
         val text = e.message.orEmpty()
         return when {
             text.contains("Authentication", ignoreCase = true) -> "电视拒绝了这台手机的调试授权，请在电视上重新点「允许」"
-            text.contains("Connection refused", ignoreCase = true) -> "电视的 5555 端口没有开放，请先打开「网络调试」"
+            text.contains("Connection refused", ignoreCase = true) ->
+                "电视的 $port 端口没有开放，请先在电视上打开「网络调试」"
             text.contains("timeout", ignoreCase = true) -> "连接超时，请确认手机和电视在同一个 Wi-Fi"
+            text.contains("No route to host", ignoreCase = true) || text.contains("EHOSTUNREACH", ignoreCase = true) ->
+                "连接不到 $host，请确认电视已开机并与手机在同一个 Wi-Fi"
             else -> "连接失败：${text.ifBlank { e.javaClass.simpleName }}"
         }
     }

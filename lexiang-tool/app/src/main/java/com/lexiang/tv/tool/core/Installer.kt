@@ -42,38 +42,53 @@ object Installer {
         onProgress: (Long, Long) -> Unit = { _, _ -> },
         onStage: (String) -> Unit = {},
     ): InstallReport {
-        val before = thirdParty(client)
-
         onStage("正在关闭安装校验")
         // Best effort: on models that honour it this is the difference between a two-second
-        // install and a dialog that never closes.
-        runCatching {
-            client.shell(
-                "settings put global verifier_verify_adb_installs 0 2>/dev/null; " +
-                    "settings put global package_verifier_enable 0 2>/dev/null; echo ok",
-                12_000,
-            )
-        }
+        // install and a dialog that never closes. It runs on its own thread while the APK is
+        // being pushed, so it costs no extra round-trip before the transfer begins.
+        val verifierOff = Thread({
+            runCatching {
+                client.shell(
+                    "settings put global verifier_verify_adb_installs 0 2>/dev/null; " +
+                        "settings put global package_verifier_enable 0 2>/dev/null; echo ok",
+                    12_000,
+                )
+            }
+        }, "lx-verifier-off").apply { isDaemon = true; start() }
 
         onStage("正在把安装包送到电视")
         val outcome = pushAnywhere(client, local, tag, onProgress)
         val remote = outcome.remote
             ?: throw AdbException(outcome.note.ifBlank { "安装包传到电视失败，请确认电视空间足够且没有息屏" })
 
+        // The settings command almost always finished during the push; never let it block install.
+        runCatching { verifierOff.join(3_000) }
+
         onStage("电视正在安装")
         val attempts = mutableListOf<InstallAttempt>()
+        // Most compatible spelling first: `--user 0` is rejected on some Android 5/6 TVs and `-g`
+        // only arrived in Android 6, so those variants run as fallbacks instead of costing every
+        // owner a failed round-trip before the real install starts.
         val commands = listOf(
-            "pm install -r -d -g --user 0" to "pm install（完整参数）",
             "pm install -r -d" to "pm install",
-            "cmd package install -r -d -g" to "cmd package install（完整参数）",
+            "pm install -r -d -g" to "pm install（授予权限）",
+            "cmd package install -r -d -g" to "cmd package install（授予权限）",
             "cmd package install -r" to "cmd package install",
         )
         var success = false
         var verificationBlocked = false
+        var timedOut = false
         for ((command, label) in commands) {
             val started = System.currentTimeMillis()
             val output = try {
-                client.shell("$command '$remote' 2>&1", 300_000)
+                // A soft timeout: a silent `pm` must not tear down a healthy ADB link, because
+                // the system-installer fallback below still needs it (and 300 s × 4 variants
+                // used to leave the owner staring at a spinner for up to 20 minutes).
+                client.shell("$command '$remote' 2>&1", 180_000, keepConnectionOnTimeout = true)
+            } catch (e: AdbTimeoutException) {
+                attempts += InstallAttempt(label, e.message ?: "电视没有及时回应", false)
+                timedOut = true
+                break
             } catch (e: Exception) {
                 attempts += InstallAttempt(label, e.message ?: "命令没有执行", false)
                 continue
@@ -104,8 +119,9 @@ object Installer {
             if (spent > 60_000) break
         }
 
-        val after = thirdParty(client)
-        val newPackages = (after - before).toList()
+        // `pm list packages` took a second or two on each side and was only used to guess the new
+        // package name; callers that need it ask `Installer.installed(pkg)` instead.
+        val newPackages = emptyList<String>()
 
         if (success) {
             runCatching { client.shell("rm -f '$remote' 2>/dev/null", 10_000) }
@@ -118,7 +134,11 @@ object Installer {
             lastOutput.contains("INSTALL_FAILED_USER_RESTRICTED", ignoreCase = true) ||
             lastOutput.contains("permission", ignoreCase = true) ||
             lastOutput.contains("not allowed", ignoreCase = true)
-        val note = if (blocked) openSystemInstaller(client, remote, verificationBlocked) else null
+        val note = when {
+            timedOut -> openSystemInstaller(client, remote, verification = false, timedOut = true)
+            blocked -> openSystemInstaller(client, remote, verificationBlocked)
+            else -> null
+        }
         return InstallReport(false, remote, newPackages, attempts, note)
     }
 
@@ -184,13 +204,6 @@ object Installer {
 
     private fun remoteSize(client: AdbClient, remote: String): Long = client.remoteSize(remote)
 
-    private fun thirdParty(client: AdbClient): Set<String> =
-        client.shell("pm list packages -3 2>/dev/null | sed 's/^package://'", 45_000)
-            .lineSequence()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() && !it.startsWith("Error") }
-            .toSet()
-
     /**
      * When the shell user may not install — or a vendor verifier rejects every adb-side command —
      * hand the APK to the TV's own installer and let the owner tap 安装 with the remote.
@@ -199,7 +212,12 @@ object Installer {
      * `file://` needs a public path: the system installer cannot read /data/local/tmp on Android
      * 7+, and some firmwares only show their confirmation dialog for files under /sdcard.
      */
-    private fun openSystemInstaller(client: AdbClient, remote: String, verification: Boolean): String {
+    private fun openSystemInstaller(
+        client: AdbClient,
+        remote: String,
+        verification: Boolean,
+        timedOut: Boolean = false,
+    ): String {
         // `pm install` may have died on a 300s timeout that invalidated the transport. The ADB
         // key is persisted, so a reconnect is silent and needs no new TV authorization.
         if (!client.connected) runCatching { client.connect(15_000) }
@@ -232,18 +250,22 @@ object Installer {
             opened = true
             break
         }
-        return if (verification) {
-            if (opened) {
+        return when {
+            timedOut && opened ->
+                "电视后台安装超时（可能弹出了确认框）。已打开系统安装界面，请用遥控器点「安装 / 同意」；" +
+                    "没弹出就用电视的文件管理器打开 $publicPath"
+            timedOut ->
+                "电视后台安装超时，安装包已放到 $publicPath，请用电视的「文件管理 / 多屏互动」打开它手动安装"
+            verification && opened ->
                 "电视厂商的安装校验拦下了后台安装（安装包本身没问题）。已打开系统安装界面，" +
                     "请回到电视桌面用遥控器点「安装 / 同意」；没弹出就用电视的文件管理器打开 $publicPath"
-            } else {
+            verification ->
                 "电视厂商的安装校验拦下了后台安装（安装包本身没问题）。请用电视的「文件管理 / 多屏互动」" +
                     "打开 $publicPath 手动安装；若确认框被视频画面盖住，先回到桌面再试"
-            }
-        } else if (opened) {
-            "电视不允许后台安装，已打开系统安装界面，用遥控器点「安装」即可（文件在 $publicPath）"
-        } else {
-            "电视不允许后台安装，安装包已放在 $publicPath，请用电视的文件管理器打开它"
+            opened ->
+                "电视不允许后台安装，已打开系统安装界面，用遥控器点「安装」即可（文件在 $publicPath）"
+            else ->
+                "电视不允许后台安装，安装包已放在 $publicPath，请用电视的文件管理器打开它"
         }
     }
 }

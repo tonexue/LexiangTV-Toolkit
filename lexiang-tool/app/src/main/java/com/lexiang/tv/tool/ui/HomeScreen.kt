@@ -45,6 +45,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lexiang.tv.tool.R
+import com.lexiang.tv.tool.core.Devices
 import com.lexiang.tv.tool.core.SavedDevice
 import com.lexiang.tv.tool.core.TaskStage
 import com.lexiang.tv.tool.core.ToolState
@@ -76,6 +77,19 @@ fun HomeScreen(
     val info = state.info
     val memory = state.memory
     val storage = state.storage
+
+    // Pre-fill the last connected TV (with its port) so reconnecting is a single tap, even after
+    // the link dropped or the app was restarted.
+    LaunchedEffect(state.isConnected, state.saved, state.lastEndpoint) {
+        if (!state.isConnected && ip.isBlank()) {
+            val remembered = state.lastEndpoint.ifBlank {
+                state.saved.firstOrNull()?.let { d ->
+                    if (d.port == Devices.DEFAULT_PORT) d.host else "${d.host}:${d.port}"
+                }.orEmpty()
+            }
+            if (remembered.isNotBlank()) ip = remembered
+        }
+    }
 
     Column(
         Modifier
@@ -186,7 +200,10 @@ private fun DeviceCard(
                     Label(info.displayName, size = 18.sp, weight = FontWeight.SemiBold, color = Color.White, maxLines = 1)
                     Spacer(Modifier.height(3.dp))
                     Label(
-                        "${state.session?.host}:${state.session?.port} · Android ${info.android}",
+                        listOfNotNull(
+                            "${state.session?.host}:${state.session?.port}",
+                            info.android.takeIf { it.isNotBlank() }?.let { "Android $it" },
+                        ).joinToString(" · "),
                         size = 10.sp,
                         color = Color.White.copy(alpha = 0.85f),
                         maxLines = 1,
@@ -203,7 +220,15 @@ private fun DeviceCard(
             Row(Modifier.fillMaxWidth()) {
                 HeroStat("可用内存", memory?.let { fmtBytes(it.availKb * 1024) } ?: "—", Modifier.weight(1f))
                 HeroStat("剩余空间", storage?.let { fmtBytes(it.freeKb * 1024) } ?: "—", Modifier.weight(1f))
-                HeroStat("当前桌面", if (info.desktopInstalled) info.homeName else "原厂桌面", Modifier.weight(1f))
+                HeroStat(
+                    "当前桌面",
+                    when {
+                        info.home.isBlank() && info.desktopPackages.isEmpty() -> "读取中…"
+                        info.desktopInstalled -> info.homeName
+                        else -> "原厂桌面"
+                    },
+                    Modifier.weight(1f),
+                )
             }
 
             Spacer(Modifier.height(18.dp))
@@ -340,7 +365,7 @@ private fun ConnectCard(
                 Column(Modifier.weight(1f)) {
                     Label("连接你的电视", size = 16.sp, weight = FontWeight.SemiBold)
                     Spacer(Modifier.height(3.dp))
-                    Label("同一 Wi-Fi，打开电视的网络调试", size = 11.sp, color = Ink.dim, lineHeight = 15.sp)
+                    Label("同一 Wi-Fi，打开电视的网络调试 · 自动识别 5555–5559 端口", size = 11.sp, color = Ink.dim, lineHeight = 15.sp)
                 }
             }
             Spacer(Modifier.height(15.dp))
@@ -348,7 +373,11 @@ private fun ConnectCard(
             Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
                 PrimaryButton(
-                    text = if (state.connecting) "连接中…" else "连接",
+                    text = when {
+                        state.connecting -> "连接中…"
+                        state.connectError != null && ip.isNotBlank() -> "重新连接"
+                        else -> "连接"
+                    },
                     modifier = Modifier.weight(1f),
                     busy = state.connecting,
                     enabled = ip.isNotBlank() || state.found.isNotEmpty(),
@@ -360,6 +389,44 @@ private fun ConnectCard(
                     enabled = !state.scanningNetwork,
                     onClick = { scope.launch { state.scanNetwork() } },
                 )
+            }
+            if (state.connectAwaitingAuth) {
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .background(Ink.amber.copy(alpha = 0.14f), RoundedCornerShape(12.dp))
+                        .border(1.dp, Ink.amber.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Spinner(Ink.amber, 14.dp)
+                    Spacer(Modifier.width(9.dp))
+                    Label(
+                        "电视屏幕弹出了「允许 USB 调试」：请用遥控器勾选「一律允许」并点确定，手机这边会自动继续",
+                        size = 11.sp,
+                        color = Ink.text,
+                        lineHeight = 16.sp,
+                        weight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            } else if (state.connecting || state.scanningNetwork) {
+                Spacer(Modifier.height(10.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Spinner(Ink.amber, 13.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Label(
+                        when {
+                            state.connecting -> state.connectNote.ifBlank { "正在连接…" }
+                            else -> "正在并行扫描局域网，发现电视会立即显示并自动连接"
+                        },
+                        size = 11.sp,
+                        color = Ink.dim,
+                        lineHeight = 16.sp,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
             }
             state.connectError?.let { error ->
                 Spacer(Modifier.height(12.dp))

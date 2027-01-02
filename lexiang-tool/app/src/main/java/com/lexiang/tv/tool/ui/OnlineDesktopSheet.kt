@@ -52,6 +52,7 @@ fun OnlineDesktopSheet(
             LaunchedEffect(Unit) {
                 if (state.onlineReleases.isEmpty() && !state.onlineLoading) state.fetchOnlineDesktops()
             }
+            InstallTaskStrip(state)
 
             if (!state.isConnected) {
                 Card(Modifier.fillMaxWidth()) {

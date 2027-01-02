@@ -17,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -53,6 +54,10 @@ class ToolState(private val app: Context) {
     var connecting by mutableStateOf(false); private set
     var connectNote by mutableStateOf(""); private set
     var connectError by mutableStateOf<String?>(null); private set
+    /** True while the TV is showing its "允许 USB 调试" dialog and waiting for the remote. */
+    var connectAwaitingAuth by mutableStateOf(false); private set
+    /** Last successful endpoint ("ip" or "ip:port"), persisted so the next visit is one tap. */
+    var lastEndpoint by mutableStateOf(prefs.getString("last.endpoint", "") ?: ""); private set
 
     var info by mutableStateOf<TvInfo?>(null); private set
     var memory by mutableStateOf<Memory?>(null); private set
@@ -224,75 +229,167 @@ class ToolState(private val app: Context) {
 
     // ---- connection ----
 
+    /** One ADB install at a time: two pushes at once fight over the same TV and corrupt progress. */
+    private val installBusy = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** Synchronous guard (unlike [task], which is posted to the main thread a frame later). */
+    private fun beginInstall(): Boolean {
+        if (!installBusy.compareAndSet(false, true)) {
+            say("正在安装上一个应用，请稍候")
+            return false
+        }
+        return true
+    }
+
+    /** Push a stage sentence into both the task card and the push panel, so neither goes stale. */
+    private fun stageInstall(text: String) {
+        main.post {
+            if (push.stage != PushStage.Idle) push = push.copy(detail = text)
+            if (task.stage == TaskStage.Running) task = task.copy(detail = text)
+        }
+    }
+
+    /** Drops every "connected" value when the transport dies. Must run on the main thread. */
+    private fun markLost(client: AdbClient) {
+        if (session?.client !== client) return
+        session = null
+        info = null
+        memory = null
+        storage = null
+        junk = emptyList()
+        apps = emptyList()
+        connectAwaitingAuth = false
+        connectNote = "与电视的连接已断开，请重新连接"
+        connectError = "连接已断开，请重新连接"
+        say("与电视的连接已断开，请重新连接")
+    }
+
     suspend fun connect(hostInput: String, portInput: Int = Devices.DEFAULT_PORT) {
         if (connecting) return
-        connecting = true
-        connectError = null
         // Accept a pasted "192.168.1.40:5557" as well as a plain IP, so a TV on a non-default
         // ADB port can be reached without hunting through the scan list.
         val (parsedHost, parsedPort) = Devices.split(hostInput)
         val host = parsedHost
-        // An explicit port argument wins; otherwise use the one embedded in the input.
-        val port = if (portInput != Devices.DEFAULT_PORT) portInput else parsedPort
+        // An explicit port argument or an "IP:port" entry wins; a bare IP is auto-discovered below.
+        val explicitPort = portInput != Devices.DEFAULT_PORT || parsedPort != Devices.DEFAULT_PORT
+        var port = if (portInput != Devices.DEFAULT_PORT) portInput else parsedPort
         if (host.isBlank()) {
-            connecting = false
             connectError = "请先输入电视 IP"
             say(connectError.orEmpty())
             return
         }
-        connectNote = "正在连接 $host:$port…"
-        beginTask("连接电视", "正在连接 $host:$port")
-        val crypto = withContext(Dispatchers.IO) { AdbKeys.load(app) }
-        val client = AdbClient(host, port, crypto)
-        // A timed-out operation closes the socket underneath us. Drop the stale "connected"
-        // state immediately so the next tap says "connect first" instead of failing cryptically.
-        client.onLost = {
+        connecting = true
+        connectError = null
+        connectAwaitingAuth = false
+        connectNote = "正在查找电视 $host…"
+        beginTask("连接电视", connectNote)
+        fun stage(text: String) {
+            val waiting = text.contains("允许")
             main.post {
-                if (session?.client === client) {
-                    session = null
-                    info = null
-                    memory = null
-                    storage = null
-                    junk = emptyList()
-                    apps = emptyList()
-                    connectNote = "与电视的连接已断开，请重新连接"
-                    connectError = "连接已断开，请重新连接"
-                    say("与电视的连接已断开，请重新连接")
+                connectNote = text
+                connectAwaitingAuth = waiting
+                if (task.stage == TaskStage.Running && task.title == "连接电视") {
+                    task = task.copy(detail = text)
                 }
             }
         }
+        val startedAt = android.os.SystemClock.elapsedRealtime()
+        var client: AdbClient? = null
         try {
-            log("连接 $host:$port")
+            if (explicitPort) {
+                stage("正在连接 $host:$port…")
+            } else {
+                // Bare IP: probe every common ADB port in parallel. TVs that moved network debugging
+                // to 5556/5557 connect on the first try, and a powered-off TV fails in ~0.6 s
+                // instead of waiting out a full TCP timeout.
+                stage("正在探测 $host 的网络调试端口（5555–5559）…")
+                val open = withContext(Dispatchers.IO) { Devices.findOpenPort(host) }
+                if (open == null) {
+                    throw AdbException("没有在 $host 找到网络调试端口（5555–5559）。请确认电视已开机并打开「网络调试」，或手动输入 IP:端口")
+                }
+                if (open != Devices.DEFAULT_PORT) log("自动发现端口 $host:$open")
+                port = open
+                stage("找到调试端口 $port，正在连接…")
+            }
+            val crypto = withContext(Dispatchers.IO) { AdbKeys.load(app) }
+            val c = AdbClient(host, port, crypto)
+            client = c
+            // A timed-out operation closes the socket underneath us. Drop the stale "connected"
+            // state immediately so the next tap says "connect first" instead of failing cryptically.
+            c.onLost = { main.post { markLost(c) } }
             withContext(Dispatchers.IO) {
-                client.connect(90_000)
-                val info = TvOps.info(client)
+                log("连接 $host:$port")
+                c.connect(90_000) { note -> stage(note) }
+                stage("调试授权已通过，正在读取电视信息…")
+                // Publish the link as soon as the fast properties arrive (~0.3 s). The home,
+                // memory and storage reads below take seconds on old TVs and used to hold the
+                // whole card at "连接中" until they all finished.
+                val quick = runCatching { TvOps.fastInfo(c) }.getOrNull()
+                    ?: TvInfo("", "", "", 0, "", "", false)
                 withContext(Dispatchers.Main) {
-                    session = Session(client, host, port)
-                    this@ToolState.info = info
-                    connectNote = "已连接 ${info.displayName}"
-                    Devices.remember(app, host, port, info.displayName)
+                    session = Session(c, host, port)
+                    info = quick
+                    connectNote = "已连接 ${quick.displayName}"
+                    connectAwaitingAuth = false
+                    val endpoint = Devices.encode(host, port)
+                    lastEndpoint = endpoint
+                    prefs.edit().putString("last.endpoint", endpoint).apply()
+                    Devices.remember(app, host, port, quick.displayName)
                     saved = Devices.load(app)
                 }
-                val mem = TvOps.memory(client)
-                val store = TvOps.storage(client)
-                withContext(Dispatchers.Main) {
-                    memory = mem
-                    storage = store
+                stage("已连接，正在读取桌面与存储…")
+                coroutineScope {
+                    // Three independent shell streams; each value is published as soon as it
+                    // lands instead of waiting for the slowest one, and any failure only leaves
+                    // a "—" on the card.
+                    val home = async { runCatching { TvOps.desktopInfo(c, quick) }.getOrNull() }
+                    val mem = async { runCatching { TvOps.memory(c) }.getOrNull() }
+                    val store = async { runCatching { TvOps.storage(c) }.getOrNull() }
+                    launch {
+                        val full = home.await() ?: return@launch
+                        withContext(Dispatchers.Main) {
+                            if (session?.client === c) {
+                                info = full
+                                connectNote = "已连接 ${full.displayName}"
+                                // If the fast prop read came back empty, fix the remembered name now.
+                                if (quick.model.isBlank() && full.model.isNotBlank()) {
+                                    Devices.remember(app, host, port, full.displayName)
+                                    saved = Devices.load(app)
+                                }
+                            }
+                        }
+                    }
+                    launch {
+                        val m = mem.await() ?: return@launch
+                        withContext(Dispatchers.Main) { if (session?.client === c) memory = m }
+                    }
+                    launch {
+                        val s = store.await() ?: return@launch
+                        withContext(Dispatchers.Main) { if (session?.client === c) storage = s }
+                    }
                 }
             }
             val message = "已连接 ${info?.displayName ?: host}"
+            log("连接完成，用时 ${android.os.SystemClock.elapsedRealtime() - startedAt} ms")
             endTask(true, message)
             say(message)
         } catch (e: Exception) {
-            runCatching { client.close() }
-            session = null
-            info = null
+            val c = client
+            runCatching { c?.close() }
+            if (c == null || session?.client === c) {
+                session = null
+                info = null
+                memory = null
+                storage = null
+            }
             connectError = e.message ?: "连接失败"
             connectNote = ""
+            connectAwaitingAuth = false
             endTask(false, connectError.orEmpty())
             say(connectError.orEmpty())
         } finally {
             connecting = false
+            connectAwaitingAuth = false
         }
     }
 
@@ -307,25 +404,40 @@ class ToolState(private val app: Context) {
         scannedOnce = false
         apps = emptyList()
         installedTarget = null
+        connectNote = ""
+        connectError = null
+        connectAwaitingAuth = false
     }
 
     suspend fun scanNetwork() {
         if (scanningNetwork) return
         scanningNetwork = true
         found = emptyList()
-        beginTask("扫描局域网", "正在寻找已打开网络调试的设备")
+        beginTask("扫描局域网", "正在并行探测常见调试端口，发现即显示")
+        var single: String? = null
         try {
-            val foundNow = Devices.scan { ip -> main.post { if (ip !in found) found = found + ip } }
+            // Probe remembered TVs first so the usual target appears within the first few hundred ms.
+            val priority = saved.map { Devices.encode(it.host, it.port) }
+            val foundNow = Devices.scan(priority) { ip -> main.post { if (ip !in found) found = found + ip } }
             main.post { found = foundNow }
             val message = if (foundNow.isEmpty()) "没有发现电视，请确认电视已打开「网络调试」" else "发现 ${foundNow.size} 台设备"
             endTask(true, message)
             say(message)
+            // Exactly one TV on the LAN is almost certainly the one the owner wants: connect now
+            // instead of making them tap the same address again.
+            if (foundNow.size == 1 && session == null) single = foundNow.first()
         } catch (e: Exception) {
             val message = "扫描失败：${e.message}"
             endTask(false, message)
             say(message)
         } finally {
             scanningNetwork = false
+        }
+        single?.let { endpoint ->
+            if (session == null) {
+                say("发现 $endpoint，正在自动连接…")
+                connect(endpoint)
+            }
         }
     }
 
@@ -501,11 +613,13 @@ class ToolState(private val app: Context) {
         val s = session ?: return
         runCatching {
             withContext(Dispatchers.IO) {
-                val mem = TvOps.memory(s.client)
-                val store = TvOps.storage(s.client)
+                val mem = async { runCatching { TvOps.memory(s.client) }.getOrNull() }
+                val store = async { runCatching { TvOps.storage(s.client) }.getOrNull() }
+                val m = mem.await()
+                val st = store.await()
                 withContext(Dispatchers.Main) {
-                    memory = mem
-                    storage = store
+                    if (m != null) memory = m
+                    if (st != null) storage = st
                 }
             }
         }
@@ -710,8 +824,8 @@ class ToolState(private val app: Context) {
         beginTask("下载更新", "正在下载 ${u.version}")
         val dest = updateFile(u.tag)
         try {
-            if (!dest.isFile || dest.length() < 200_000) {
-                if (dest.isFile) dest.delete()
+            if (!validApk(dest)) {
+                if (dest.exists()) dest.delete()
                 withContext(Dispatchers.IO) {
                     Github.download(u.asset, dest, mirrorChoice, lastGoodMirror) { sent, total ->
                         progress(sent, total, "下载更新")
@@ -720,7 +834,8 @@ class ToolState(private val app: Context) {
                 rememberMirror()
             }
             // Never flag a truncated download as ready, otherwise "安装" opens a broken APK.
-            if (!dest.isFile || dest.length() < 200_000) {
+            if (!validApk(dest)) {
+                runCatching { dest.delete() }
                 throw IllegalStateException("更新包下载不完整，请重新下载")
             }
             updateReady = true
@@ -747,7 +862,8 @@ class ToolState(private val app: Context) {
     fun installUpdate() {
         val u = update ?: run { say("还没有可安装的新版本"); return }
         val file = updateFile(u.tag)
-        if (!file.isFile || file.length() < 200_000) {
+        if (!validApk(file)) {
+            runCatching { file.delete() }
             updateReady = false
             say("更新包不完整，请重新下载")
             return
@@ -779,6 +895,30 @@ class ToolState(private val app: Context) {
                 pendingPermissionAction = null
                 resume()
             }
+        }
+        pingIfStale()
+    }
+
+    private var lastPingAt = 0L
+
+    /**
+     * After the owner comes back to the app, confirm the link is still alive so the card never
+     * claims "已连接" while the TV has gone to sleep or switched Wi-Fi. Skipped while a task owns
+     * the connection and rate-limited so quick app switches do not add shell traffic.
+     */
+    private fun pingIfStale() {
+        val s = session ?: return
+        if (connecting || task.running) return
+        val now = System.currentTimeMillis()
+        if (now - lastPingAt < 15_000) return
+        lastPingAt = now
+        guardScope.launch {
+            val alive = withContext(Dispatchers.IO) {
+                // 4 s is plenty for a healthy LAN shell; the old 8 s left a dead TV looking
+                // "已连接" for far too long after the app returned to the foreground.
+                runCatching { s.client.shell("echo lx-alive", 4_000).contains("lx-alive") }.getOrDefault(false)
+            }
+            if (!alive) main.post { markLost(s.client) }
         }
     }
 
@@ -886,23 +1026,47 @@ class ToolState(private val app: Context) {
 
     suspend fun installOnlineDesktop(id: String) {
         val d = OnlineDesktops.spec(id)
-        val release = onlineReleases[d.repo] ?: runCatching {
+        if (task.running) {
+            say("请等当前任务完成")
+            return
+        }
+        var lookupShown = false
+        val cached = onlineReleases[d.repo]
+        if (cached == null) {
+            beginTask("安装 ${d.label}", "正在确认最新版本")
+            lookupShown = true
+        }
+        val release = cached ?: runCatching {
             withContext(Dispatchers.IO) { Github.latestAny(d.repo, d.label, mirrorChoice, lastGoodMirror) }
-        }.getOrNull() ?: run { say("读不到 ${d.label} 的版本，换个线路再试"); return }
+        }.getOrNull()
+        if (release == null) {
+            val message = "读不到 ${d.label} 的版本，换个线路再试"
+            if (lookupShown) endTask(false, message)
+            say(message)
+            return
+        }
         var asset = release.assets.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
         var label = d.label
+        var tag = release.tag.ifBlank { "latest" }
         if (asset == null) {
+            if (!lookupShown) {
+                beginTask("安装 ${d.label}", "正在历史版本里查找 APK")
+                lookupShown = true
+            }
             val found = withContext(Dispatchers.IO) {
                 Github.findApkInHistory(d.repo, mirrorChoice, lastGoodMirror)
             }
             if (found == null) {
-                say("${d.label} 最近 ${Github.HISTORY_LIMIT} 个版本都没有 APK，请到 GitHub 页面下载")
+                val message = "${d.label} 最近 ${Github.HISTORY_LIMIT} 个版本都没有 APK，请到 GitHub 页面下载"
+                if (lookupShown) endTask(false, message)
+                say(message)
                 return
             }
             asset = found.second
             label = "${d.label} ${found.first}"
+            tag = found.first
         }
-        installAsset(asset, label, "online-$id")
+        installAsset(asset, label, "online-$id-$tag")
     }
 
     // ---- GitHub app search ----
@@ -988,59 +1152,80 @@ class ToolState(private val app: Context) {
             asset = found.second
             label = "${hit.name} ${found.first}"
         }
-        installAsset(asset, label, "search-${hit.repo.replace('/', '-')}")
+        installAsset(asset, label, "search-${hit.repo.replace('/', '-')}-${hit.tag.ifBlank { "latest" }}")
     }
 
     /** Download any release APK and push it to the TV without touching its Home setting. */
     private suspend fun installAsset(asset: ReleaseAsset, label: String, tag: String): File? {
         val s = session ?: run { say("请先连接电视"); return null }
-        beginTask("安装 $label", "准备 ${asset.name}")
-        push = PushState(stage = PushStage.Preparing, title = label, detail = "准备安装包")
-        // Key the cache by both tag and asset name so two versions/releases of the same repo
-        // never reuse each other's APK. This was a source of "install fails" on repeated searches.
-        val safeTag = "$tag-${asset.name}".replace(Regex("[^A-Za-z0-9._-]"), "_").take(120)
-        val dest = File(app.cacheDir, "$safeTag.apk")
+        if (!beginInstall()) return null
         try {
-            if (!dest.isFile || dest.length() < 200_000) {
-                if (dest.exists()) dest.delete()
-                taskStep(0.02f, "正在下载 ${asset.name}")
-                withContext(Dispatchers.IO) {
-                    Github.download(asset, dest, mirrorChoice, lastGoodMirror) { sent, total ->
-                        progress(sent, total, "下载", weight = 0.5f)
+            beginTask("安装 $label", "准备 ${asset.name}")
+            push = PushState(stage = PushStage.Preparing, title = label, detail = "准备安装包")
+            // Key the cache by both tag and asset name so two versions/releases of the same repo
+            // never reuse each other's APK. This was a source of "install fails" on repeated searches.
+            val safeTag = "$tag-${asset.name}".replace(Regex("[^A-Za-z0-9._-]"), "_").take(120)
+            val dest = File(app.cacheDir, "$safeTag.apk")
+            // Leftovers from a killed download are removed up front so cacheDir never fills up.
+            app.cacheDir.listFiles().orEmpty()
+                .filter { it.isFile && it.name.startsWith("$safeTag.apk.part") }
+                .forEach { runCatching { it.delete() } }
+            try {
+                if (!validApk(dest)) {
+                    // Never reuse a leftover file: an older build with the same name, or a truncated
+                    // download from a killed process, would fail `pm install` forever with "解析错误".
+                    if (dest.exists()) dest.delete()
+                    taskStep(0.02f, "正在下载 ${asset.name}")
+                    stageInstall("正在下载 ${asset.name}")
+                    withContext(Dispatchers.IO) {
+                        Github.download(asset, dest, mirrorChoice, lastGoodMirror) { sent, total ->
+                            progress(sent, total, "下载", weight = 0.5f)
+                        }
                     }
+                    rememberMirror()
+                    if (!validApk(dest)) {
+                        runCatching { dest.delete() }
+                        throw AdbException("下载的安装包不完整，无法解析，请重试或换条线路")
+                    }
+                    log("下载完成 ${fmtBytes(dest.length())}")
+                } else {
+                    log("复用已下载的安装包 ${asset.name}")
+                    progress(dest.length(), dest.length(), "下载", weight = 0.5f)
                 }
-                rememberMirror()
-            }
-            taskStep(0.52f, "正在推送到电视")
-            push = push.copy(stage = PushStage.Sending, detail = "正在推送到电视")
-            val report = withContext(Dispatchers.IO) {
-                Installer.install(
-                    client = s.client,
-                    local = dest,
-                    tag = safeTag,
-                    onProgress = { sent, total -> progress(sent, total, "推送", weight = 0.45f, offset = 0.5f) },
-                    onStage = { stage -> main.post { push = push.copy(detail = stage) } },
-                )
-            }
-            log(report.raw.take(400))
-            if (!report.ok) {
-                val message = report.note ?: installFailure(report.raw)
-                push = push.copy(stage = PushStage.Failed, detail = message, raw = report.raw)
+                taskStep(0.52f, "正在推送到电视")
+                push = push.copy(stage = PushStage.Sending, detail = "正在推送到电视")
+                stageInstall("正在推送到电视")
+                val report = withContext(Dispatchers.IO) {
+                    Installer.install(
+                        client = s.client,
+                        local = dest,
+                        tag = safeTag,
+                        onProgress = { sent, total -> progress(sent, total, "推送", weight = 0.45f, offset = 0.5f) },
+                        onStage = { text -> stageInstall(text) },
+                    )
+                }
+                log(report.raw.take(400))
+                if (!report.ok) {
+                    val message = report.note ?: installFailure(report.raw)
+                    push = push.copy(stage = PushStage.Failed, detail = message, raw = report.raw)
+                    endTask(false, message)
+                    say(message)
+                    return null
+                }
+                push = push.copy(stage = PushStage.Done, detail = "已安装 $label", progress = 1f, raw = report.raw)
+                endTask(true, "已安装 $label")
+                say("已安装 $label")
+                return dest
+            } catch (e: Exception) {
+                val message = e.message ?: "安装失败"
+                log(message)
+                push = push.copy(stage = PushStage.Failed, detail = message)
                 endTask(false, message)
                 say(message)
                 return null
             }
-            push = push.copy(stage = PushStage.Done, detail = "已安装 $label", progress = 1f, raw = report.raw)
-            endTask(true, "已安装 $label")
-            say("已安装 $label")
-            return dest
-        } catch (e: Exception) {
-            val message = e.message ?: "安装失败"
-            log(message)
-            push = push.copy(stage = PushStage.Failed, detail = message)
-            endTask(false, message)
-            say(message)
-            return null
+        } finally {
+            installBusy.set(false)
         }
     }
 
@@ -1274,11 +1459,20 @@ class ToolState(private val app: Context) {
             say("请等当前任务完成")
             return
         }
-        val apk = marketApks[item.repo] ?: withContext(Dispatchers.IO) {
-            Market.bestApk(item.repo, item.label, mirrorChoice, lastGoodMirror, tvAbis())
-        }.also { main.post { marketApks = marketApks + (item.repo to it) } }
+        val apk = marketApks[item.repo] ?: run {
+            // Show a running task while the release is being looked up, so the sheet's button
+            // reacts immediately instead of looking dead for a second or two.
+            beginTask("安装 ${item.label}", "正在查找可安装的 TV 版本")
+            taskStep(0.02f, "正在查找可安装的 TV 版本")
+            val looked = withContext(Dispatchers.IO) {
+                Market.bestApk(item.repo, item.label, mirrorChoice, lastGoodMirror, tvAbis())
+            }
+            main.post { marketApks = marketApks + (item.repo to looked) }
+            looked
+        }
         if (apk == null) {
             val message = "这个仓库最近 ${Github.HISTORY_LIMIT} 个版本都没有 APK，可打开 GitHub 页面查看源码"
+            endTask(false, message)
             say(message)
             return
         }
@@ -1290,13 +1484,28 @@ class ToolState(private val app: Context) {
             val pkg = runCatching {
                 app.packageManager.getPackageArchiveInfo(file.absolutePath, 0)?.packageName
             }.getOrNull()
-            if (pkg != null) recordMarketInstalled(item.repo, pkg, apk.tag)
-            refreshMarketInstalled()
+            if (pkg != null) {
+                recordMarketInstalled(item.repo, pkg, apk.tag)
+                // We just watched pm say Success, so the card can flip to 已安装 right away instead
+                // of waiting for a full `pm list packages` round-trip on the TV.
+                main.post { marketInstalledNow = marketInstalledNow + (item.repo to true) }
+            } else {
+                refreshMarketInstalled()
+            }
         }
     }
 
     suspend fun installDesktop(specId: String, flavor: String) {
         val s = session ?: run { say("请先连接电视"); return }
+        if (!beginInstall()) return
+        try {
+            installDesktopLocked(s, specId, flavor)
+        } finally {
+            installBusy.set(false)
+        }
+    }
+
+    private suspend fun installDesktopLocked(s: Session, specId: String, flavor: String) {
         val spec = runCatching { DesktopCatalog.spec(specId) }.getOrNull() ?: return
         val target = DesktopCatalog.target(specId, flavor)
         val release = releases[specId] ?: runCatching {
@@ -1306,11 +1515,21 @@ class ToolState(private val app: Context) {
 
         beginTask("安装 ${target.label} ${target.flavorLabel}", "准备 ${asset.name}")
         push = PushState(stage = PushStage.Preparing, title = target.label, detail = "准备安装包")
-        val dest = File(app.cacheDir, "github-$specId-$flavor.apk")
+        // The release tag is part of the cache name: a stale APK from an older version used to be
+        // reused for every later install because the name was just `github-<spec>-<flavor>.apk`.
+        val tagSafe = release.tag.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "latest" }
+        val dest = File(app.cacheDir, "github-$specId-$flavor-$tagSafe.apk")
         try {
+            val prefix = "github-$specId-$flavor"
+            app.cacheDir.listFiles().orEmpty()
+                .filter { it.isFile && it.name.startsWith(prefix) && it.name != dest.name }
+                .filter { it.name.endsWith(".apk") || it.name.contains(".apk.part") }
+                .forEach { runCatching { it.delete() } }
             log("下载 ${asset.name} ${String.format(Locale.US, "%.1f", asset.sizeMb)} MB")
-            if (!dest.isFile || dest.length() < 200_000) {
+            if (!validApk(dest)) {
+                if (dest.exists()) dest.delete()
                 taskStep(0.02f, "正在下载 ${asset.name}")
+                stageInstall("正在下载 ${asset.name}")
                 val mirror = withContext(Dispatchers.IO) {
                     Github.download(asset, dest, mirrorChoice, lastGoodMirror) { sent, total ->
                         progress(sent, total, "下载", weight = 0.5f)
@@ -1318,6 +1537,10 @@ class ToolState(private val app: Context) {
                 }
                 rememberMirror()
                 log("下载线路 ${mirror.label}")
+                if (!validApk(dest)) {
+                    runCatching { dest.delete() }
+                    throw AdbException("下载的安装包不完整，无法解析，请重试或换条线路")
+                }
             } else {
                 progress(dest.length(), dest.length(), "下载", weight = 0.5f)
             }
@@ -1325,20 +1548,21 @@ class ToolState(private val app: Context) {
 
             taskStep(0.52f, "正在推送到电视")
             push = push.copy(stage = PushStage.Sending, detail = "正在推送到电视")
+            stageInstall("正在推送到电视")
             val report = withContext(Dispatchers.IO) {
                 Installer.install(
                     client = s.client,
                     local = dest,
-                    tag = "$specId-$flavor",
+                    tag = "$specId-$flavor-$tagSafe",
                     onProgress = { sent, total -> progress(sent, total, "推送", weight = 0.33f, offset = 0.5f) },
-                    onStage = { stage -> main.post { push = push.copy(detail = stage) } },
+                    onStage = { text -> stageInstall(text) },
                 )
             }
             log(report.raw.take(400))
-            taskStep(0.8f, "正在确认安装结果")
-            val present = report.newPackages.any { it.startsWith(target.pkg) } ||
+            taskStep(0.85f, "正在确认安装结果")
+            val present = report.ok ||
                 withContext(Dispatchers.IO) { runCatching { Installer.installed(s.client, target.pkg) }.getOrDefault(false) }
-            if (!report.ok && !present) {
+            if (!present) {
                 val message = report.note ?: installFailure(report.raw)
                 push = push.copy(stage = PushStage.Failed, detail = message, raw = report.raw)
                 endTask(false, message)
@@ -1346,27 +1570,38 @@ class ToolState(private val app: Context) {
                 return
             }
 
-            taskStep(0.92f, "正在设置主页与守护")
+            taskStep(0.90f, "正在设置主页与守护")
+            stageInstall("正在授予桌面权限")
             withContext(Dispatchers.IO) { TvOps.grantWriteSecure(s.client, target.pkg) }
             if (target.guardService != null) {
+                stageInstall("正在启用桌面守护服务")
                 withContext(Dispatchers.IO) { TvOps.enableGuard(s.client, target.pkg, target.guardService) }
                 log("已启用守护服务 ${target.guardService}")
             }
+            stageInstall("正在设置默认主页")
             val homeOutput = withContext(Dispatchers.IO) { TvOps.setHome(s.client, target.component) }
             log(homeOutput.trim().take(160))
             // Vendor-private power-on properties: some firmwares ignore set-home-activity at boot
             // and open the stock launcher first, then the guard pulls it back seconds later.
-            val sdk = latestSdk(s.client)
+            val sdk = info?.sdk?.takeIf { it > 0 } ?: latestSdk(s.client)
+            stageInstall("正在配置开机直达")
             val bootApplied = withContext(Dispatchers.IO) {
                 TvOps.configureBootLaunch(s.client, target.pkg, target.component, sdk)
             }
             bootApplied.forEach { log("开机直达：$it") }
+            stageInstall("正在打开桌面并确认主页")
             withContext(Dispatchers.IO) { runCatching { TvOps.startDesktop(s.client, target.component) } }
-            val latest = withContext(Dispatchers.IO) { runCatching { TvOps.info(s.client) }.getOrNull() }
-            if (latest != null) info = latest
+            // One targeted read instead of a full device-info round-trip (which re-lists packages).
+            val homeNow = withContext(Dispatchers.IO) { runCatching { TvOps.currentHome(s.client) }.getOrDefault("") }
+            val base = info ?: TvInfo("", "", "", sdk, "", "", false)
+            info = base.copy(
+                home = homeNow.ifBlank { base.home },
+                hasDesktop = true,
+                desktopPackages = (base.desktopPackages + target.pkg).distinct(),
+            )
 
             installedTarget = target
-            val ok = latest?.home?.startsWith(target.pkg) == true
+            val ok = homeNow.startsWith(target.pkg)
             val bootHint = if (bootApplied.isEmpty()) "" else "，已配置开机直达"
             val message = when {
                 ok -> "已安装并接管主页键$bootHint"
@@ -1583,6 +1818,15 @@ class ToolState(private val app: Context) {
         val s = session ?: return
         val uri = apkUri ?: run { say("先选择一个 APK"); return }
         if (push.stage == PushStage.Sending) return
+        if (!beginInstall()) return
+        try {
+            installApkLocked(s, uri)
+        } finally {
+            installBusy.set(false)
+        }
+    }
+
+    private suspend fun installApkLocked(s: Session, uri: Uri) {
         beginTask("安装应用", "正在读取安装包")
         push = PushState(stage = PushStage.Preparing, title = "安装应用", detail = "正在读取安装包")
         try {
@@ -1594,14 +1838,18 @@ class ToolState(private val app: Context) {
             if (!looksLikeApk(file)) {
                 throw AdbException("这个文件不是完整的 APK（${fmtBytes(file.length())}），可能还没下载完")
             }
+            if (!validApk(file)) {
+                throw AdbException("这个 APK 无法解析，可能还没下载完，或不是电视能安装的应用")
+            }
             push = push.copy(stage = PushStage.Sending, detail = "正在发送 ${fmtBytes(file.length())}")
+            stageInstall("正在发送 ${fmtBytes(file.length())}")
             val report = withContext(Dispatchers.IO) {
                 Installer.install(
                     client = s.client,
                     local = file,
                     tag = "user",
                     onProgress = { sent, total -> progress(sent, total) },
-                    onStage = { stage -> main.post { push = push.copy(detail = stage) } },
+                    onStage = { text -> stageInstall(text) },
                 )
             }
             log(report.raw.take(400))
@@ -1630,6 +1878,26 @@ class ToolState(private val app: Context) {
         val head = ByteArray(4)
         file.inputStream().use { it.read(head) }
         head[0] == 'P'.code.toByte() && head[1] == 'K'.code.toByte()
+    }.getOrDefault(false)
+
+    /**
+     * A cached download is reused only when the phone can actually parse it as an APK. A truncated
+     * file left by an interrupted download or an older build would otherwise be pushed again on
+     * every retry and fail on the TV with a parse error.
+     */
+    private fun validApk(file: File): Boolean = runCatching {
+        if (!file.isFile || file.length() < 200_000) return false
+        val head = ByteArray(2)
+        file.inputStream().use { it.read(head) }
+        if (head[0] != 'P'.code.toByte() || head[1] != 'K'.code.toByte()) return false
+        if (app.packageManager.getPackageArchiveInfo(file.absolutePath, 0)?.packageName?.isNotBlank() == true) {
+            return true
+        }
+        // A phone's parser can be older than the build tools that produced the APK. A complete
+        // zip with a manifest and dex is still a package the TV may accept.
+        java.util.zip.ZipFile(file).use { zip ->
+            zip.getEntry("AndroidManifest.xml") != null && zip.getEntry("classes.dex") != null
+        }
     }.getOrDefault(false)
 
     private suspend fun copyToCache(uri: Uri, name: String): File? = withContext(Dispatchers.IO) {

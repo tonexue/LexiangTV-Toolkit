@@ -38,12 +38,38 @@ object TvOps {
 
     // ---- device ----
 
-    fun info(client: AdbClient): TvInfo {
+    /**
+     * The quick half of the device info: five getprop reads in one shell round-trip (~0.2 s).
+     * The connect screen publishes this first so the TV shows as connected immediately, then
+     * [desktopInfo], memory and storage load in parallel in the background.
+     */
+    fun fastInfo(client: AdbClient): TvInfo {
         val raw = client.shell(
             "echo @@M; getprop ro.product.model; echo @@B; getprop ro.product.brand; " +
                 "echo @@R; getprop ro.build.version.release; echo @@S; getprop ro.build.version.sdk; " +
-                "echo @@A; getprop ro.product.cpu.abi; echo @@H; " +
-                "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null | tail -n 1; " +
+                "echo @@A; getprop ro.product.cpu.abi",
+            12_000,
+        )
+        val s = sections(raw)
+        return TvInfo(
+            model = s["M"]?.firstOrNull()?.trim().orEmpty(),
+            brand = s["B"]?.firstOrNull()?.trim().orEmpty(),
+            android = s["R"]?.firstOrNull()?.trim().orEmpty(),
+            sdk = s["S"]?.firstOrNull()?.trim()?.toIntOrNull() ?: 0,
+            abi = s["A"]?.firstOrNull()?.trim().orEmpty(),
+            home = "",
+            hasDesktop = false,
+        )
+    }
+
+    /**
+     * The slow half: current Home and installed launchers. `cmd package resolve-activity` and a
+     * `pm list packages` grep can each take a second or two on older TVs, so this runs beside the
+     * memory and storage reads instead of in front of them.
+     */
+    fun desktopInfo(client: AdbClient, base: TvInfo): TvInfo {
+        val raw = client.shell(
+            "echo @@H; cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null | tail -n 1; " +
                 "echo @@D; pm list packages 2>/dev/null | grep -E 'app\\.orchard\\.tv|app\\.halotv\\.launcher' | head -10",
             25_000,
         )
@@ -59,17 +85,14 @@ object TvOps {
             home = Regex("""([a-zA-Z0-9_.]+)/([a-zA-Z0-9_.$]+)""").find(resumed)?.value.orEmpty()
         }
         val desktops = s["D"].orEmpty().map { it.removePrefix("package:").trim() }.filter { it.isNotEmpty() }
-        return TvInfo(
-            model = s["M"]?.firstOrNull()?.trim().orEmpty(),
-            brand = s["B"]?.firstOrNull()?.trim().orEmpty(),
-            android = s["R"]?.firstOrNull()?.trim().orEmpty(),
-            sdk = s["S"]?.firstOrNull()?.trim()?.toIntOrNull() ?: 0,
-            abi = s["A"]?.firstOrNull()?.trim().orEmpty(),
+        return base.copy(
             home = home,
             hasDesktop = desktops.isNotEmpty(),
             desktopPackages = desktops,
         )
     }
+
+    fun info(client: AdbClient): TvInfo = desktopInfo(client, fastInfo(client))
 
     fun memory(client: AdbClient): Memory = parseMemory(client.shell("cat /proc/meminfo 2>/dev/null", 15_000))
 
@@ -401,7 +424,6 @@ object TvOps {
      */
     fun configureBootLaunch(client: AdbClient, pkg: String, component: String, sdk: Int): List<String> {
         val done = mutableListOf<String>()
-        fun sh(cmd: String): String = runCatching { client.shell(cmd, 20_000) }.getOrDefault("").trim()
         fun blank(value: String) = value.isBlank() || value.equals("null", ignoreCase = true)
         // Official script writes `pkg/.MainActivity`; our targets use the fully-qualified class.
         // Expand the shorthand so repeat installs compare equal and don't rewrite the property.
@@ -411,40 +433,62 @@ object TvOps {
             return "$p/$a"
         }
 
+        // Read every value the rules need in ONE shell round-trip. The previous version ran up to
+        // eight sequential `sh()` calls, which added several seconds to every desktop install on
+        // older TVs before anything was even written.
+        val read = client.shell(
+            "echo @@BA; settings get system boot_app_componentname 2>/dev/null; " +
+                "echo @@BM; settings get system boot_app_mode 2>/dev/null; " +
+                "echo @@TCL; pm path com.tcl.ttvs 2>/dev/null; " +
+                "echo @@JAM; pm path com.jamdeo.tv.vod 2>/dev/null; " +
+                "echo @@VT; getprop persist.vt.use_home_pkg; " +
+                "echo @@BS; getprop persist.sys.boot.source_pkg",
+            20_000,
+        )
+        val sec = sections(read)
+        fun first(key: String): String =
+            sec[key].orEmpty().firstOrNull { it.isNotBlank() }?.trim().orEmpty().let { if (it == "null") "" else it }
+
+        val writes = mutableListOf<String>()
+
         // TCL / FFALCON: com.tcl.ttvs reads boot_app_mode / boot_app_componentname at power-on.
         // Only where the firmware has the setting: the service is installed or a value exists.
-        val bootApp = sh("settings get system boot_app_componentname 2>/dev/null")
-        val tclFw = sh("pm path com.tcl.ttvs 2>/dev/null").contains("package:")
-        if ((tclFw || !blank(bootApp)) && norm(bootApp) != norm(component)) {
-            val bootMode = sh("settings get system boot_app_mode 2>/dev/null")
-            val savedApp = if (blank(bootApp)) "none" else bootApp
-            val savedMode = if (blank(bootMode)) "none" else bootMode
-            sh("settings put global aerial_boot_app_componentname ${quote(savedApp)}")
-            sh("settings put global aerial_boot_app_mode ${quote(savedMode)}")
-            if (savedMode == "none") sh("settings put system boot_app_mode boot_launcher")
-            sh("settings put system boot_app_componentname ${quote(component)}")
+        val bootApp = first("BA")
+        val bootMode = first("BM")
+        val tclFw = sec["TCL"].orEmpty().any { it.contains("package:") }
+        if ((tclFw || bootApp.isNotBlank()) && norm(bootApp) != norm(component)) {
+            val savedApp = bootApp.ifBlank { "none" }
+            val savedMode = bootMode.ifBlank { "none" }
+            writes += "settings put global aerial_boot_app_componentname ${quote(savedApp)}"
+            writes += "settings put global aerial_boot_app_mode ${quote(savedMode)}"
+            if (savedMode == "none") writes += "settings put system boot_app_mode boot_launcher"
+            writes += "settings put system boot_app_componentname ${quote(component)}"
             done += "TCL/雷鸟 开机组件 → $component（原值 $savedApp / $savedMode 已备份）"
         }
 
         // Hisense VIDAA: the firmware opens this package by explicit component, past the HOME role.
         // Also cover the case where it is empty but 聚好看 (com.jamdeo.tv.vod) is the launcher.
-        val hasJamdeo = sh("pm path com.jamdeo.tv.vod 2>/dev/null").contains("package:")
-        var vtHome = sh("getprop persist.vt.use_home_pkg")
-        if (blank(vtHome) && hasJamdeo) vtHome = "-"
-        if (!blank(vtHome) && vtHome != pkg) {
-            sh("settings put global aerial_vt_home_pkg ${quote(vtHome)}")
-            sh("setprop persist.vt.use_home_pkg ${quote(pkg)}")
+        val hasJamdeo = sec["JAM"].orEmpty().any { it.contains("package:") }
+        var vtHome = first("VT")
+        if (vtHome.isBlank() && hasJamdeo) vtHome = "-"
+        if (vtHome.isNotBlank() && vtHome != pkg) {
+            writes += "settings put global aerial_vt_home_pkg ${quote(vtHome)}"
+            writes += "setprop persist.vt.use_home_pkg ${quote(pkg)}"
             done += "海信 主页包 → $pkg（原值 $vtHome 已备份）"
         }
 
         // VIDAA on Android 14+ (MT9655) also reads this one at cold boot / wake. Only where empty.
         if (sdk >= 34 && hasJamdeo) {
-            val bootSource = sh("getprop persist.sys.boot.source_pkg")
-            if (blank(bootSource)) {
-                sh("settings put global aerial_boot_source_pkg -")
-                sh("setprop persist.sys.boot.source_pkg ${quote(pkg)}")
+            val bootSource = first("BS")
+            if (bootSource.isBlank()) {
+                writes += "settings put global aerial_boot_source_pkg -"
+                writes += "setprop persist.sys.boot.source_pkg ${quote(pkg)}"
                 done += "海信 开机来源包 → $pkg（原值空，已备份 -）"
             }
+        }
+        if (writes.isNotEmpty()) {
+            // One more round-trip for all writes, preserving their order.
+            runCatching { client.shell(writes.joinToString("; ") + "; echo ok", 20_000) }
         }
         return done
     }
